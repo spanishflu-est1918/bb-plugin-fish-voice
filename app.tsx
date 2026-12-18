@@ -459,9 +459,14 @@ function VoiceOverlayBar() {
               };
             } else if (name === "switch_thread") {
               const nextThreadId =
-                typeof args.threadId === "string" ? args.threadId : undefined;
+                typeof args.threadId === "string" ? args.threadId.trim() : undefined;
               const query =
                 typeof args.query === "string" ? args.query : undefined;
+              // Optimistic 0ms UI navigation when the exact threadId is already known from the thread map.
+              if (nextThreadId && nextThreadId.startsWith("thr_")) {
+                activeThreadIdRef.current = nextThreadId;
+                navigate.toThread(nextThreadId);
+              }
               const res = await rpc.call("switchThread", {
                 fromThreadId: currentThreadId,
                 threadId: nextThreadId,
@@ -469,17 +474,28 @@ function VoiceOverlayBar() {
               });
               activeThreadIdRef.current = res.threadId;
               controller.rebind(res.threadId, res.threadTitle);
-              navigate.toThread(res.threadId);
+              if (!nextThreadId || nextThreadId !== res.threadId) {
+                navigate.toThread(res.threadId);
+              }
               setAgentWorking(res.threadStatus === "active");
               setActivityNote(`Switched to ${res.threadTitle}`);
+              // Send tool result & trigger reply first, then hot-update session context.
+              sendWsJson({
+                type: "conversation.item.create",
+                item: {
+                  type: "function_call_output",
+                  call_id: callId,
+                  output: JSON.stringify({
+                    ok: true,
+                    threadId: res.threadId,
+                    threadTitle: res.threadTitle,
+                    status: res.threadStatus,
+                  }),
+                },
+              });
               sendWsJson(res.sessionUpdate);
-              output = {
-                ok: true,
-                threadId: res.threadId,
-                threadTitle: res.threadTitle,
-                status: res.threadStatus,
-                note: "Navigated BB UI and rebound this live voice session to the new thread.",
-              };
+              sendWsJson({ type: "response.create" });
+              return;
             } else {
               output = { ok: false, error: `Unknown tool: ${name}` };
             }

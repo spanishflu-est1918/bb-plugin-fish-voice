@@ -556,7 +556,18 @@ export default async function plugin(bb: BbPluginApi) {
     return stored?.trim() || `${defaultVoiceId.slice(0, 8)}…`;
   }
 
-  async function getLiveThreadMap(limit = 20): Promise<
+  let cachedThreadMap: {
+    atMs: number;
+    rows: Array<{
+      id: string;
+      title: string;
+      status: string;
+      projectId: string | null;
+      projectName: string;
+    }>;
+  } | null = null;
+
+  async function getLiveThreadMap(limit = 20, forceRefresh = false): Promise<
     Array<{
       id: string;
       title: string;
@@ -565,14 +576,24 @@ export default async function plugin(bb: BbPluginApi) {
       projectName: string;
     }>
   > {
-    const projectsRes = await bb.sdk.projects.list({ includePersonal: true });
+    if (
+      !forceRefresh &&
+      cachedThreadMap &&
+      Date.now() - cachedThreadMap.atMs < 10_000 &&
+      cachedThreadMap.rows.length >= limit
+    ) {
+      return cachedThreadMap.rows.slice(0, limit);
+    }
+    const [projectsRes, listRes] = await Promise.all([
+      bb.sdk.projects.list({ includePersonal: true }),
+      bb.sdk.threads.list({ limit: Math.max(limit, 30), archived: false }),
+    ]);
     const projectRows = Array.isArray(projectsRes)
       ? projectsRes
       : ((projectsRes as { projects?: Array<{ id: string; name: string }> })
           .projects ?? []);
     const projectMap = new Map(projectRows.map((p) => [p.id, p.name]));
 
-    const listRes = await bb.sdk.threads.list({ limit, archived: false });
     const rows = Array.isArray(listRes)
       ? listRes
       : ((
@@ -586,28 +607,29 @@ export default async function plugin(bb: BbPluginApi) {
           }
         ).threads ?? []);
 
-    return rows.map((t) => ({
+    const mapped = rows.map((t) => ({
       id: t.id,
       title: t.title || "Untitled thread",
       status: t.status,
       projectId: t.projectId ?? null,
       projectName: t.projectId ? projectMap.get(t.projectId) ?? "" : "",
     }));
+    cachedThreadMap = { atMs: Date.now(), rows: mapped };
+    return mapped.slice(0, limit);
   }
 
   async function buildThreadContextForVoice(threadId: string) {
-    const [thread, availableThreads] = await Promise.all([
+    const t0 = Date.now();
+    const [thread, availableThreads, timeline, bg] = await Promise.all([
       bb.sdk.threads.get({ threadId }),
       getLiveThreadMap(20).catch(() => []),
+      bb.sdk.threads.timeline({ threadId }).catch(() => null),
+      bb.sdk.threads.experimental_backgroundTasks
+        .list({ threadId })
+        .catch(() => null),
     ]);
-    let recentMessages: RealtimeMessageContext[] = [];
-    let runningTasks: string[] = [];
-    try {
-      const timeline = await bb.sdk.threads.timeline({ threadId });
-      recentMessages = extractRecentMessages(timeline);
-    } catch {
-      // Fallback to last output if timeline shape differs.
-    }
+
+    let recentMessages = timeline ? extractRecentMessages(timeline) : [];
     if (recentMessages.length === 0) {
       try {
         const out = await bb.sdk.threads.output({ threadId });
@@ -618,18 +640,18 @@ export default async function plugin(bb: BbPluginApi) {
         // Non-fatal.
       }
     }
-    try {
-      const bg = await bb.sdk.threads.experimental_backgroundTasks.list({
-        threadId,
-      });
-      runningTasks = bg.backgroundTasks
-        .filter((t) => t.taskStatus === "running" || t.taskStatus === "pending")
-        .map((t) => t.description)
-        .filter(Boolean)
-        .slice(0, 5);
-    } catch {
-      // Non-fatal.
-    }
+
+    const runningTasks = bg
+      ? bg.backgroundTasks
+          .filter((t) => t.taskStatus === "running" || t.taskStatus === "pending")
+          .map((t) => t.description)
+          .filter(Boolean)
+          .slice(0, 5)
+      : [];
+
+    bb.log.info(
+      `[ctx] thread=${threadId} built in ${Date.now() - t0}ms (recent=${recentMessages.length}, map=${availableThreads.length}, bg=${runningTasks.length})`,
+    );
     return { thread, recentMessages, runningTasks, availableThreads };
   }
 
@@ -827,6 +849,7 @@ export default async function plugin(bb: BbPluginApi) {
     },
 
     async switchThread({ fromThreadId, threadId, query }) {
+      const t0 = Date.now();
       const cfg = await settings.get();
       const resolved = resolveProviderConfig(cfg);
       let targetId = threadId?.trim() || "";
@@ -896,7 +919,7 @@ export default async function plugin(bb: BbPluginApi) {
       });
 
       bb.log.info(
-        `Switched voice session from ${fromThreadId ?? "none"} -> ${targetId} (${thread.title || "Untitled"})`,
+        `[rpc:switchThread] ${fromThreadId ?? "none"} -> ${targetId} (${thread.title || "Untitled"}) query=${JSON.stringify(query ?? "")} in ${Date.now() - t0}ms`,
       );
 
       return {
@@ -1022,6 +1045,7 @@ export default async function plugin(bb: BbPluginApi) {
     },
 
     async dispatchToThread({ threadId, message }) {
+      const t0 = Date.now();
       attachedThreads.set(threadId, Date.now());
       await bb.sdk.threads.send({
         threadId,
@@ -1029,6 +1053,9 @@ export default async function plugin(bb: BbPluginApi) {
         input: [{ type: "text", text: message, mentions: [] }],
       });
       const thread = await bb.sdk.threads.get({ threadId });
+      bb.log.info(
+        `[rpc:dispatchToThread] thread=${threadId} status=${thread.status} len=${message.length} in ${Date.now() - t0}ms`,
+      );
       return {
         ok: true,
         threadId,
@@ -1173,10 +1200,15 @@ export default async function plugin(bb: BbPluginApi) {
             }
 
             const ws = new WebSocket(resolved.upstreamWsUrl, { headers });
+            const wsOpenedAt = Date.now();
+            let firstAudioLogged = false;
             upstream = ws;
             activeRelays.add(ws);
 
             ws.on("open", () => {
+              bb.log.info(
+                `[ws:open] provider=${resolved.provider} handshake=${Date.now() - wsOpenedAt}ms queued=${pendingFrames.length}`,
+              );
               for (const frame of pendingFrames.splice(0)) {
                 ws.send(frame);
               }
@@ -1185,6 +1217,41 @@ export default async function plugin(bb: BbPluginApi) {
             ws.on("message", (data) => {
               const text =
                 typeof data === "string" ? data : data.toString("utf8");
+              // Log control/lifecycle events (never raw audio PCM chunks) for end-to-end latency debugging.
+              try {
+                const evt = JSON.parse(text) as Record<string, unknown>;
+                const type = typeof evt.type === "string" ? evt.type : "";
+                if (
+                  type === "response.output_audio.delta" ||
+                  type === "response.audio.delta"
+                ) {
+                  if (!firstAudioLogged) {
+                    firstAudioLogged = true;
+                    bb.log.info(`[ws:in] first_audio_delta`);
+                  }
+                } else if (type === "response.created") {
+                  firstAudioLogged = false;
+                  bb.log.info(`[ws:in] ${type}`);
+                } else if (
+                  type === "session.created" ||
+                  type === "session.updated" ||
+                  type === "input_audio_buffer.speech_started" ||
+                  type === "input_audio_buffer.speech_stopped" ||
+                  type === "response.done"
+                ) {
+                  bb.log.info(`[ws:in] ${type}`);
+                } else if (type === "response.function_call_arguments.done") {
+                  bb.log.info(
+                    `[ws:in] tool_call name=${String(evt.name ?? "")} args=${String(evt.arguments ?? "").slice(0, 160)}`,
+                  );
+                } else if (type === "error") {
+                  bb.log.warn(
+                    `[ws:in] error=${JSON.stringify(evt.error ?? evt).slice(0, 300)}`,
+                  );
+                }
+              } catch {
+                // Ignore non-JSON frame.
+              }
               try {
                 clientSocket.send(text);
               } catch {
@@ -1194,6 +1261,7 @@ export default async function plugin(bb: BbPluginApi) {
 
             ws.on("unexpected-response", (_req, res) => {
               const code = res.statusCode ?? 502;
+              bb.log.warn(`[ws:unexpected-response] provider=${resolved.provider} http=${code}`);
               const message =
                 code === 402
                   ? resolved.provider === "openrouter"
@@ -1210,7 +1278,8 @@ export default async function plugin(bb: BbPluginApi) {
               }
             });
 
-            ws.on("error", () => {
+            ws.on("error", (err) => {
+              bb.log.warn(`[ws:error] ${err?.message ?? "unknown"}`);
               try {
                 clientSocket.close(1011, "Upstream Fish Audio connection error");
               } catch {
@@ -1218,7 +1287,11 @@ export default async function plugin(bb: BbPluginApi) {
               }
             });
 
-            ws.on("close", (code) => {
+            ws.on("close", (code, reasonBuf) => {
+              const reason = reasonBuf?.toString("utf8") || "";
+              bb.log.info(
+                `[ws:close] code=${code} duration=${Math.round((Date.now() - wsOpenedAt) / 1000)}s reason=${reason.slice(0, 120)}`,
+              );
               activeRelays.delete(ws);
               if (upstream === ws) upstream = null;
               try {
@@ -1234,6 +1307,18 @@ export default async function plugin(bb: BbPluginApi) {
             typeof data === "string"
               ? data
               : new TextDecoder().decode(data);
+          if (!text.includes('"input_audio_buffer.append"')) {
+            try {
+              const evt = JSON.parse(text) as { type?: unknown; item?: { type?: unknown } };
+              if (typeof evt.type === "string") {
+                bb.log.info(
+                  `[ws:out] ${evt.type}${evt.item?.type ? ` (${String(evt.item.type)})` : ""}`,
+                );
+              }
+            } catch {
+              // Ignore non-JSON.
+            }
+          }
           if (upstream && upstream.readyState === WebSocket.OPEN) {
             upstream.send(text);
           } else if (pendingFrames.length < 64) {
