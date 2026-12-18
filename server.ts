@@ -556,8 +556,50 @@ export default async function plugin(bb: BbPluginApi) {
     return stored?.trim() || `${defaultVoiceId.slice(0, 8)}…`;
   }
 
+  async function getLiveThreadMap(limit = 20): Promise<
+    Array<{
+      id: string;
+      title: string;
+      status: string;
+      projectId: string | null;
+      projectName: string;
+    }>
+  > {
+    const projectsRes = await bb.sdk.projects.list({ includePersonal: true });
+    const projectRows = Array.isArray(projectsRes)
+      ? projectsRes
+      : ((projectsRes as { projects?: Array<{ id: string; name: string }> })
+          .projects ?? []);
+    const projectMap = new Map(projectRows.map((p) => [p.id, p.name]));
+
+    const listRes = await bb.sdk.threads.list({ limit, archived: false });
+    const rows = Array.isArray(listRes)
+      ? listRes
+      : ((
+          listRes as {
+            threads?: Array<{
+              id: string;
+              title?: string | null;
+              status: string;
+              projectId?: string | null;
+            }>;
+          }
+        ).threads ?? []);
+
+    return rows.map((t) => ({
+      id: t.id,
+      title: t.title || "Untitled thread",
+      status: t.status,
+      projectId: t.projectId ?? null,
+      projectName: t.projectId ? projectMap.get(t.projectId) ?? "" : "",
+    }));
+  }
+
   async function buildThreadContextForVoice(threadId: string) {
-    const thread = await bb.sdk.threads.get({ threadId });
+    const [thread, availableThreads] = await Promise.all([
+      bb.sdk.threads.get({ threadId }),
+      getLiveThreadMap(20).catch(() => []),
+    ]);
     let recentMessages: RealtimeMessageContext[] = [];
     let runningTasks: string[] = [];
     try {
@@ -588,7 +630,7 @@ export default async function plugin(bb: BbPluginApi) {
     } catch {
       // Non-fatal.
     }
-    return { thread, recentMessages, runningTasks };
+    return { thread, recentMessages, runningTasks, availableThreads };
   }
 
   bb.rpc.register(rpcContract, {
@@ -763,27 +805,7 @@ export default async function plugin(bb: BbPluginApi) {
     },
 
     async listThreads({ filter, query }) {
-      const projectsRes = await bb.sdk.projects.list({ includePersonal: true });
-      const projectRows = Array.isArray(projectsRes)
-        ? projectsRes
-        : ((projectsRes as { projects?: Array<{ id: string; name: string }> })
-            .projects ?? []);
-      const projectMap = new Map(projectRows.map((p) => [p.id, p.name]));
-
-      const listRes = await bb.sdk.threads.list({ limit: 30, archived: false });
-      const rows = Array.isArray(listRes)
-        ? listRes
-        : ((
-            listRes as {
-              threads?: Array<{
-                id: string;
-                title?: string | null;
-                status: string;
-                projectId?: string | null;
-              }>;
-            }
-          ).threads ?? []);
-
+      const rows = await getLiveThreadMap(30);
       const q = (query ?? "").trim().toLowerCase();
       const filtered = rows
         .filter((t) => {
@@ -791,23 +813,17 @@ export default async function plugin(bb: BbPluginApi) {
             return false;
           }
           if (q) {
-            const title = (t.title ?? "").toLowerCase();
-            const proj = (t.projectId ? projectMap.get(t.projectId) ?? "" : "").toLowerCase();
-            return title.includes(q) || proj.includes(q) || t.id.toLowerCase().includes(q);
+            return (
+              t.title.toLowerCase().includes(q) ||
+              t.projectName.toLowerCase().includes(q) ||
+              t.id.toLowerCase().includes(q)
+            );
           }
           return true;
         })
-        .slice(0, 15);
+        .slice(0, 20);
 
-      return {
-        threads: filtered.map((t) => ({
-          id: t.id,
-          title: t.title || "Untitled thread",
-          status: t.status,
-          projectId: t.projectId ?? null,
-          projectName: t.projectId ? projectMap.get(t.projectId) ?? "" : "",
-        })),
-      };
+      return { threads: filtered };
     },
 
     async switchThread({ fromThreadId, threadId, query }) {
@@ -816,25 +832,32 @@ export default async function plugin(bb: BbPluginApi) {
       let targetId = threadId?.trim() || "";
 
       if (!targetId && query?.trim()) {
-        const listRes = await bb.sdk.threads.list({ limit: 50, archived: false });
-        const rows = Array.isArray(listRes)
-          ? listRes
-          : ((
-              listRes as {
-                threads?: Array<{
-                  id: string;
-                  title?: string | null;
-                  status: string;
-                }>;
-              }
-            ).threads ?? []);
+        const rows = await getLiveThreadMap(50);
         const q = query.trim().toLowerCase();
-        const exact = rows.find((t) => (t.title ?? "").toLowerCase() === q);
-        const partial =
-          exact ??
-          rows.find((t) => (t.title ?? "").toLowerCase().includes(q)) ??
-          rows.find((t) => t.id.toLowerCase().includes(q));
-        if (partial) targetId = partial.id;
+        const tokens = q.split(/\s+/).filter((tok) => tok.length >= 2);
+        const exact = rows.find((t) => t.title.toLowerCase() === q);
+        if (exact) {
+          targetId = exact.id;
+        } else {
+          let bestScore = 0;
+          let bestId = "";
+          for (const t of rows) {
+            const hay = `${t.title} ${t.projectName} ${t.id}`.toLowerCase();
+            if (hay.includes(q)) {
+              targetId = t.id;
+              break;
+            }
+            const score = tokens.reduce(
+              (acc, tok) => acc + (hay.includes(tok) ? 1 : 0),
+              0,
+            );
+            if (score > bestScore) {
+              bestScore = score;
+              bestId = t.id;
+            }
+          }
+          if (!targetId && bestId) targetId = bestId;
+        }
       }
 
       if (!targetId) {
@@ -851,7 +874,7 @@ export default async function plugin(bb: BbPluginApi) {
       }
       attachedThreads.set(targetId, Date.now());
 
-      const { thread, recentMessages, runningTasks } =
+      const { thread, recentMessages, runningTasks, availableThreads } =
         await buildThreadContextForVoice(targetId);
 
       const projectOverrides = await readProjectVoices();
@@ -863,12 +886,18 @@ export default async function plugin(bb: BbPluginApi) {
         sanitizeFishVoiceId(cfg.defaultVoiceId);
 
       const instructions = buildVoiceShellInstructions({
+        threadId: targetId,
         threadTitle: thread.title,
         threadStatus: thread.status,
         providerId: thread.providerId,
         runningTasks,
         recentMessages,
+        availableThreads,
       });
+
+      bb.log.info(
+        `Switched voice session from ${fromThreadId ?? "none"} -> ${targetId} (${thread.title || "Untitled"})`,
+      );
 
       return {
         ok: true,
@@ -902,15 +931,17 @@ export default async function plugin(bb: BbPluginApi) {
         estimateSessionCostUsd(usage.seconds).toFixed(4),
       );
 
-      const { thread, recentMessages, runningTasks } =
+      const { thread, recentMessages, runningTasks, availableThreads } =
         await buildThreadContextForVoice(threadId);
 
       const instructions = buildVoiceShellInstructions({
+        threadId,
         threadTitle: thread.title,
         threadStatus: thread.status,
         providerId: thread.providerId,
         runningTasks,
         recentMessages,
+        availableThreads,
       });
 
       const projectOverrides = await readProjectVoices();

@@ -13,13 +13,22 @@ export interface RealtimeMessageContext {
   text: string;
 }
 
+export interface WorkspaceThreadEntry {
+  id: string;
+  title: string;
+  status: string;
+  projectName: string;
+}
+
 export interface VoiceShellInstructionsInput {
+  threadId?: string | null;
   threadTitle?: string | null;
   threadStatus?: string | null;
   providerId?: string | null;
   model?: string | null;
   runningTasks?: string[];
   recentMessages?: RealtimeMessageContext[];
+  availableThreads?: WorkspaceThreadEntry[];
 }
 
 export interface FishRealtimeToolDefinition {
@@ -180,7 +189,7 @@ export function buildVoiceShellInstructions(
     "TWO-SPEED EXECUTION:",
     "- For quick status questions, recap, or clarifying discussion: answer directly in <1s using your live context below (or call get_live_context for fresh state).",
     "- For ANY real workspace action (reading/editing files, running tests/commands, searching, building, or steering active work): give a brief 3-5 word first-person ack ('On it, checking now') and call run_coding_task immediately. Never guess or fabricate file contents, diffs, or test outputs.",
-    "- If the user asks what threads are running or wants to switch/open another thread: call list_threads or switch_thread immediately (the UI will navigate right there and keep this voice call live).",
+    "- If the user asks what threads are running or wants to switch/open another thread: check the live thread map below and call switch_thread with the exact threadId immediately (or call list_threads if you need a fresh list). The BB UI will navigate right there and keep this voice call live.",
     "- If the user asks to stop or cancel active work: call abort_coding_task immediately.",
     "INTERRUPTION: If the user interrupts you while speaking, stop immediately and respond to their new point.",
     "COMPLETION UPDATES: When you receive an [INTERNAL RESULT] message, your background work just finished — speak the outcome naturally in first person in 1-2 crisp sentences, without mentioning any internal event.",
@@ -189,6 +198,20 @@ export function buildVoiceShellInstructions(
 
   if (input.runningTasks && input.runningTasks.length > 0) {
     lines.push(`Active background tasks: ${input.runningTasks.join("; ")}`);
+  }
+
+  if (input.availableThreads && input.availableThreads.length > 0) {
+    lines.push(
+      "Live BB thread map (pass exact threadId to switch_thread to navigate immediately):",
+    );
+    for (const t of input.availableThreads.slice(0, 20)) {
+      const currentMark =
+        input.threadId && t.id === input.threadId ? " [CURRENT]" : "";
+      const proj = t.projectName ? `${t.projectName} / ` : "";
+      lines.push(
+        `- ${t.id} [${t.status}]${currentMark}: ${proj}${t.title}`,
+      );
+    }
   }
 
   const recent = (input.recentMessages ?? [])
