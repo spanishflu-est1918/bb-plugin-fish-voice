@@ -3,15 +3,26 @@
   "version": "0.1.0",
   "type": "module",
   "keywords": [
-    "bb-plugin"
+    "bb-plugin",
+    "voice",
+    "realtime",
+    "audio",
+    "speech",
+    "openrouter",
+    "hands-free"
   ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/spanishflu-est1918/bb-plugin-fish-voice.git"
+  },
   "engines": {
     "bb": ">=0.52",
     "bbPluginSdk": ">=0.6.255"
   },
   "bb": {
     "name": "Fish Voice",
-    "description": "Real-time <500ms full-duplex voice conversations with any live BB thread via Fish Audio Realtime1-Mini.",
+    "description": "Talk to any BB thread in under 500ms with full-duplex Fish Audio voice, barge-in, 9 studio presets, and hands-free thread switching.",
     "branding": {
       "icon": "Mic"
     },
@@ -26,7 +37,12 @@
     "typecheck": "tsc --noEmit",
     "build": "bb plugin build"
   },
-  "bbMarketplace": {},
+  "bbMarketplace": {
+    "category": "agents-and-providers",
+    "secondaryCategories": [
+      "thread-management"
+    ]
+  },
   "dependencies": {
     "@radix-ui/react-checkbox": "^1.4.2",
     "@radix-ui/react-slot": "^1.5.1",
