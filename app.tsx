@@ -365,6 +365,7 @@ function VoiceOverlayBar() {
           }
         }, 8_000);
 
+        let sessionConfigured = false;
         ws.onopen = () => {
           window.clearTimeout(connectTimer);
           if (cancelled) {
@@ -374,8 +375,9 @@ function VoiceOverlayBar() {
           sessionStartMsRef.current = Date.now();
           lastActivityMsRef.current = Date.now();
           controller.setMode("live");
-          setActivityNote("Live · speak anytime");
+          setActivityNote("Syncing thread context…");
           ws.send(JSON.stringify(session.sessionUpdate));
+          sessionConfigured = true;
         };
 
         const handleToolCall = async (
@@ -463,7 +465,12 @@ function VoiceOverlayBar() {
           }
           const type = typeof msg.type === "string" ? msg.type : "";
 
-          if (
+          if (type === "session.created" && !sessionConfigured) {
+            ws.send(JSON.stringify(session.sessionUpdate));
+            sessionConfigured = true;
+          } else if (type === "session.updated") {
+            setActivityNote("Live · bridged to thread");
+          } else if (
             type === "response.output_audio.delta" ||
             type === "response.audio.delta"
           ) {

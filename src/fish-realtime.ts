@@ -39,18 +39,14 @@ export interface FishEphemeralTokenResult {
 export interface FishSessionUpdateEvent {
   type: "session.update";
   session: {
-    model: string;
+    type: "realtime";
     instructions: string;
-    voice?: string;
     tools: FishRealtimeToolDefinition[];
     tool_choice: "auto";
-    input_audio_format: "pcm16";
-    output_audio_format: "pcm16";
-    input_audio_transcription: {
-      model: string;
-    };
-    turn_detection: {
-      type: "server_vad";
+    audio?: {
+      output?: {
+        voice?: string;
+      };
     };
   };
 }
@@ -146,12 +142,13 @@ export function buildVoiceShellInstructions(
   const provider = input.providerId?.trim() || "BB agent";
 
   const lines: string[] = [
-    "You are the live voice interface for a real coding/assistant agent running inside BB.",
-    `Active thread: ${JSON.stringify(title)} | Provider: ${provider} | Status: ${status}.`,
-    "Speak concisely, naturally, and conversationally for real-time voice. Never output markdown, code fences, bullet points, or long monologues.",
-    "STRICT RULE: Never guess or invent facts about files, code, git state, tests, or tool results. For any real task, question about the codebase, edit, command, or follow-up work, give a quick 1-sentence spoken acknowledgement (like 'On it, sending that to the thread now') and immediately call send_to_agent.",
-    "If the user interrupts you while speaking, stop immediately and address their new point. If they want to change direction while the thread is working, call send_to_agent to steer the running turn.",
-    "When you receive a [THREAD UPDATE] message from BB (agent completed, failed, or needs input), summarize the outcome naturally in 1 to 3 crisp spoken sentences.",
+    "You are ONLY the voice bridge for a real AI coding/assistant agent running inside this BB thread. You are NOT the agent yourself.",
+    `Active BB thread: ${JSON.stringify(title)} | Agent: ${provider} | Status: ${status}.`,
+    "CRITICAL RULE: For EVERY user request, question, instruction, or follow-up — unless it is literally just 'hello' or 'stop' — you MUST call send_to_agent with the user's message so it lands in the real BB thread. NEVER answer questions about code, files, projects, status, or ideas yourself.",
+    "When calling send_to_agent, keep any spoken acknowledgement to 3–6 words (like 'Sending that to the thread now').",
+    "If the user asks what the agent is doing or what it said, call get_agent_status or read_latest_output. If they ask to stop/cancel, call stop_agent.",
+    "When you receive a [THREAD UPDATE] message from BB (agent finished, failed, or needs input), summarize the agent's real reply concisely in 1 to 3 spoken sentences. Avoid markdown, code blocks, or bullet lists.",
+    "If the user interrupts you while speaking, stop immediately and listen to their new instruction.",
   ];
 
   const recent = (input.recentMessages ?? [])
@@ -183,19 +180,11 @@ export function buildSessionUpdateEvent(options: {
   return {
     type: "session.update",
     session: {
-      model: options.model ?? OPENROUTER_FISH_REALTIME_MODEL,
+      type: "realtime",
       instructions: options.instructions,
-      ...(voice ? { voice } : {}),
       tools: options.tools ?? FISH_VOICE_TOOLS,
       tool_choice: "auto",
-      input_audio_format: "pcm16",
-      output_audio_format: "pcm16",
-      input_audio_transcription: {
-        model: "whisper-1",
-      },
-      turn_detection: {
-        type: "server_vad",
-      },
+      ...(voice ? { audio: { output: { voice } } } : {}),
     },
   };
 }

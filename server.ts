@@ -37,15 +37,19 @@ export type VoiceThreadEventPayload =
 const sessionUpdateSchema = z.object({
   type: z.literal("session.update"),
   session: z.object({
-    model: z.string(),
+    type: z.literal("realtime"),
     instructions: z.string(),
-    voice: z.string().optional(),
     tools: z.array(z.any()),
     tool_choice: z.literal("auto"),
-    input_audio_format: z.literal("pcm16"),
-    output_audio_format: z.literal("pcm16"),
-    input_audio_transcription: z.object({ model: z.string() }),
-    turn_detection: z.object({ type: z.literal("server_vad") }),
+    audio: z
+      .object({
+        output: z
+          .object({
+            voice: z.string().optional(),
+          })
+          .optional(),
+      })
+      .optional(),
   }),
 });
 

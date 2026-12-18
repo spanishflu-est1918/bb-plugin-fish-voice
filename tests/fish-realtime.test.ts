@@ -49,14 +49,14 @@ describe("fish-realtime helpers", () => {
     const evt = buildSessionUpdateEvent({
       instructions: "Test instructions",
       voice: "0123456789abcdef0123456789abcdef",
-      model: FISH_REALTIME_MODEL,
     });
     expect(evt.type).toBe("session.update");
-    expect(evt.session.model).toBe(FISH_REALTIME_MODEL);
-    expect(evt.session.voice).toBe("0123456789abcdef0123456789abcdef");
+    expect(evt.session.type).toBe("realtime");
+    expect(evt.session.audio?.output?.voice).toBe(
+      "0123456789abcdef0123456789abcdef",
+    );
     expect(evt.session.tools).toEqual(FISH_VOICE_TOOLS);
     expect(evt.session.tool_choice).toBe("auto");
-    expect(evt.session.turn_detection).toEqual({ type: "server_vad" });
   });
 
   it("mints ephemeral ek-fish- token via Fish Audio auth endpoint", async () => {
