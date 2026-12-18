@@ -142,7 +142,14 @@ export const rpcContract = defineRpcContract({
       threadId: z.string(),
       title: z.string(),
       status: z.string(),
+      runningTasks: z.array(z.string()),
       lastAssistantText: z.string(),
+      recentTurns: z.array(
+        z.object({
+          role: z.enum(["user", "assistant"]),
+          text: z.string(),
+        }),
+      ),
     }),
   },
 });
@@ -398,6 +405,7 @@ export default async function plugin(bb: BbPluginApi) {
 
       const thread = await bb.sdk.threads.get({ threadId });
       let recentMessages: RealtimeMessageContext[] = [];
+      let runningTasks: string[] = [];
       try {
         const timeline = await bb.sdk.threads.timeline({ threadId });
         recentMessages = extractRecentMessages(timeline);
@@ -414,11 +422,24 @@ export default async function plugin(bb: BbPluginApi) {
           // Non-fatal: start without recent context.
         }
       }
+      try {
+        const bg = await bb.sdk.threads.experimental_backgroundTasks.list({
+          threadId,
+        });
+        runningTasks = bg.backgroundTasks
+          .filter((t) => t.taskStatus === "running" || t.taskStatus === "pending")
+          .map((t) => t.description)
+          .filter(Boolean)
+          .slice(0, 5);
+      } catch {
+        // Non-fatal if background tasks API unavailable.
+      }
 
       const instructions = buildVoiceShellInstructions({
         threadTitle: thread.title,
         threadStatus: thread.status,
         providerId: thread.providerId,
+        runningTasks,
         recentMessages,
       });
 
@@ -517,17 +538,41 @@ export default async function plugin(bb: BbPluginApi) {
     async getThreadStatus({ threadId }) {
       const thread = await bb.sdk.threads.get({ threadId });
       let lastText = "";
+      let recentTurns: RealtimeMessageContext[] = [];
+      let runningTasks: string[] = [];
       try {
         const out = await bb.sdk.threads.output({ threadId });
         lastText = truncateForSpeech(out.output, 900);
       } catch {
         lastText = "";
       }
+      try {
+        const timeline = await bb.sdk.threads.timeline({ threadId });
+        recentTurns = extractRecentMessages(timeline)
+          .slice(-4)
+          .map((m) => ({ role: m.role, text: truncateForSpeech(m.text, 280) }));
+      } catch {
+        recentTurns = [];
+      }
+      try {
+        const bg = await bb.sdk.threads.experimental_backgroundTasks.list({
+          threadId,
+        });
+        runningTasks = bg.backgroundTasks
+          .filter((t) => t.taskStatus === "running" || t.taskStatus === "pending")
+          .map((t) => t.description)
+          .filter(Boolean)
+          .slice(0, 5);
+      } catch {
+        runningTasks = [];
+      }
       return {
         threadId,
         title: thread.title || "Untitled thread",
         status: thread.status,
+        runningTasks,
         lastAssistantText: lastText,
+        recentTurns,
       };
     },
   });

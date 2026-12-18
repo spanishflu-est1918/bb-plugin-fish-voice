@@ -105,6 +105,9 @@ function VoiceOverlayBar() {
   const playbackRef = useRef<Pcm16PlaybackQueue | null>(null);
   const mutedRef = useRef(false);
   const speakingRef = useRef(false);
+  const userSpeakingRef = useRef(false);
+  const responseInFlightRef = useRef(false);
+  const pendingUpdatesRef = useRef<string[]>([]);
   const agentWorkingRef = useRef(false);
   const elapsedRef = useRef(0);
   const sessionStartMsRef = useRef(0);
@@ -196,7 +199,38 @@ function VoiceOverlayBar() {
     }
   }, []);
 
-  // Inject async thread updates pushed by server.ts into the live Fish Audio session.
+  // WHEN_IDLE delivery: only inject background results when user isn't talking and no response is in flight.
+  const flushPendingUpdates = useCallback(() => {
+    if (
+      userSpeakingRef.current ||
+      responseInFlightRef.current ||
+      speakingRef.current
+    ) {
+      return;
+    }
+    const next = pendingUpdatesRef.current.shift();
+    if (!next) return;
+    sendWsJson({
+      type: "conversation.item.create",
+      item: {
+        type: "message",
+        role: "user",
+        content: [{ type: "input_text", text: next }],
+      },
+    });
+    sendWsJson({ type: "response.create" });
+  }, [sendWsJson]);
+
+  const enqueueWhenIdle = useCallback(
+    (internalText: string) => {
+      // Keep only the freshest update if multiple pile up.
+      pendingUpdatesRef.current = [internalText];
+      flushPendingUpdates();
+    },
+    [flushPendingUpdates],
+  );
+
+  // Inject async background results pushed by server.ts using WHEN_IDLE scheduling.
   useRealtime(
     VOICE_THREAD_CHANNEL,
     useCallback(
@@ -210,71 +244,38 @@ function VoiceOverlayBar() {
 
         if (evt.kind === "active") {
           setAgentWorking(true);
-          setActivityNote("Agent is working…");
+          setActivityNote("Working in background…");
           return;
         }
 
         if (evt.kind === "idle") {
           setAgentWorking(false);
-          setActivityNote("Agent finished — speaking summary");
+          setActivityNote("Done · speaking result");
           const summary = truncateForSpeech(evt.summary, 800);
-          sendWsJson({
-            type: "conversation.item.create",
-            item: {
-              type: "message",
-              role: "user",
-              content: [
-                {
-                  type: "input_text",
-                  text: `[THREAD UPDATE] The BB agent finished its turn. Summarize this concisely in 1 to 3 spoken sentences: ${summary}`,
-                },
-              ],
-            },
-          });
-          sendWsJson({ type: "response.create" });
+          enqueueWhenIdle(
+            `[INTERNAL RESULT] Your background coding work just completed. Speak the result directly in first person in 1 to 2 crisp sentences (never mention a thread or backend): ${summary}`,
+          );
           return;
         }
 
         if (evt.kind === "failed") {
           setAgentWorking(false);
-          setActivityNote("Agent hit an error");
-          sendWsJson({
-            type: "conversation.item.create",
-            item: {
-              type: "message",
-              role: "user",
-              content: [
-                {
-                  type: "input_text",
-                  text: `[THREAD UPDATE] The BB agent turn failed with error: ${evt.error}. Inform the user briefly.`,
-                },
-              ],
-            },
-          });
-          sendWsJson({ type: "response.create" });
+          setActivityNote("Hit an error");
+          enqueueWhenIdle(
+            `[INTERNAL RESULT] Your background coding work failed with: ${evt.error}. Tell the user concisely in first person.`,
+          );
           return;
         }
 
         if (evt.kind === "interaction_pending") {
           setAgentWorking(false);
-          setActivityNote("Agent needs your input");
-          sendWsJson({
-            type: "conversation.item.create",
-            item: {
-              type: "message",
-              role: "user",
-              content: [
-                {
-                  type: "input_text",
-                  text: `[THREAD UPDATE] The BB agent is waiting for user input in the composer: ${evt.title}. Let the user know briefly.`,
-                },
-              ],
-            },
-          });
-          sendWsJson({ type: "response.create" });
+          setActivityNote("Needs approval in composer");
+          enqueueWhenIdle(
+            `[INTERNAL RESULT] You need the user's approval or input in the composer for: ${evt.title}. Ask them briefly in first person.`,
+          );
         }
       },
-      [sendWsJson, touchActivity],
+      [enqueueWhenIdle, touchActivity],
     ),
   );
 
@@ -398,33 +399,32 @@ function VoiceOverlayBar() {
 
           let output: Record<string, unknown>;
           try {
-            if (name === "send_to_agent") {
-              const message =
-                typeof args.message === "string" ? args.message.trim() : "";
-              if (!message) {
-                output = { ok: false, error: "Empty message" };
+            if (name === "run_coding_task") {
+              const instruction =
+                typeof args.instruction === "string"
+                  ? args.instruction.trim()
+                  : "";
+              if (!instruction) {
+                output = { ok: false, error: "Empty instruction" };
               } else {
                 setAgentWorking(true);
-                setActivityNote(`Sent to thread: "${message.slice(0, 48)}"`);
+                setActivityNote(`Working: "${instruction.slice(0, 48)}"`);
                 const res = await rpc.call("dispatchToThread", {
                   threadId: target!.threadId,
-                  message,
+                  message: instruction,
                 });
                 output = {
                   ok: true,
                   status: res.status,
-                  note: "Dispatched to the BB agent thread. You will receive a [THREAD UPDATE] when it completes.",
+                  note: "Started asynchronously in your workspace. Stay quiet or keep chatting; you will receive an [INTERNAL RESULT] when finished.",
                 };
               }
-            } else if (name === "stop_agent") {
-              setActivityNote("Stopping agent turn…");
+            } else if (name === "abort_coding_task") {
+              setActivityNote("Stopping current task…");
               await rpc.call("stopThread", { threadId: target!.threadId });
               setAgentWorking(false);
-              output = { ok: true, note: "Stopped the active turn." };
-            } else if (
-              name === "get_agent_status" ||
-              name === "read_latest_output"
-            ) {
+              output = { ok: true, note: "Stopped the active work." };
+            } else if (name === "get_live_context") {
               const st = await rpc.call("getThreadStatus", {
                 threadId: target!.threadId,
               });
@@ -432,7 +432,9 @@ function VoiceOverlayBar() {
               output = {
                 status: st.status,
                 title: st.title,
-                lastAssistantText: st.lastAssistantText || "(no reply yet)",
+                runningTasks: st.runningTasks,
+                lastAssistantText: st.lastAssistantText || "(none yet)",
+                recentTurns: st.recentTurns,
               };
             } else {
               output = { ok: false, error: `Unknown tool: ${name}` };
@@ -469,7 +471,12 @@ function VoiceOverlayBar() {
             ws.send(JSON.stringify(session.sessionUpdate));
             sessionConfigured = true;
           } else if (type === "session.updated") {
-            setActivityNote("Live · bridged to thread");
+            setActivityNote("Live · speak anytime");
+          } else if (type === "response.created") {
+            responseInFlightRef.current = true;
+          } else if (type === "response.done") {
+            responseInFlightRef.current = false;
+            window.setTimeout(() => flushPendingUpdates(), 150);
           } else if (
             type === "response.output_audio.delta" ||
             type === "response.audio.delta"
@@ -480,9 +487,13 @@ function VoiceOverlayBar() {
             }
           } else if (type === "input_audio_buffer.speech_started") {
             touchActivity();
+            userSpeakingRef.current = true;
             // Instant barge-in: cut local playback immediately.
             playbackRef.current?.flush();
             setActivityNote("Listening…");
+          } else if (type === "input_audio_buffer.speech_stopped") {
+            userSpeakingRef.current = false;
+            window.setTimeout(() => flushPendingUpdates(), 350);
           } else if (type === "response.function_call_arguments.done") {
             const callId =
               typeof msg.call_id === "string" ? msg.call_id : "";

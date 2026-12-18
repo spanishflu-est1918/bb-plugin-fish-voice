@@ -17,6 +17,8 @@ export interface VoiceShellInstructionsInput {
   threadTitle?: string | null;
   threadStatus?: string | null;
   providerId?: string | null;
+  model?: string | null;
+  runningTasks?: string[];
   recentMessages?: RealtimeMessageContext[];
 }
 
@@ -51,55 +53,45 @@ export interface FishSessionUpdateEvent {
   };
 }
 
-const MAX_RECENT_MESSAGES = 8;
-const MAX_MESSAGE_CHARS = 360;
+const MAX_RECENT_MESSAGES = 10;
+const MAX_MESSAGE_CHARS = 420;
 const FISH_VOICE_ID_RE = /^[a-f0-9]{32}$/i;
 
+// Two-speed toolset: fast read-only context lookup vs async coding execution.
 export const FISH_VOICE_TOOLS: FishRealtimeToolDefinition[] = [
   {
     type: "function",
-    name: "send_to_agent",
+    name: "get_live_context",
     description:
-      "Send an instruction, question, code request, or mid-turn steer to the active BB agent thread. Use this for any real work, codebase/file lookup, command execution, or follow-up task.",
+      "Fast read-only snapshot of your current status, running background tasks, and latest output in this workspace. Call this before answering status questions if you need fresh state.",
+    parameters: {
+      type: "object",
+      properties: {},
+      required: [],
+    },
+  },
+  {
+    type: "function",
+    name: "run_coding_task",
+    description:
+      "Execute real coding, file inspection, edits, shell commands, web research, or steer your currently running work in the workspace. Always use this for any action that reads/writes files, runs commands, or needs deep reasoning.",
     parameters: {
       type: "object",
       properties: {
-        message: {
+        instruction: {
           type: "string",
           description:
-            "Clear, concise prompt or steering instruction to send to the BB agent thread.",
+            "Exact, unambiguous instruction or steering update from the user to execute.",
         },
       },
-      required: ["message"],
+      required: ["instruction"],
     },
   },
   {
     type: "function",
-    name: "get_agent_status",
+    name: "abort_coding_task",
     description:
-      "Check whether the active BB agent thread is running, idle, failed, or waiting for user input.",
-    parameters: {
-      type: "object",
-      properties: {},
-      required: [],
-    },
-  },
-  {
-    type: "function",
-    name: "stop_agent",
-    description:
-      "Stop the currently running turn in the active BB agent thread when the user asks to cancel or halt work.",
-    parameters: {
-      type: "object",
-      properties: {},
-      required: [],
-    },
-  },
-  {
-    type: "function",
-    name: "read_latest_output",
-    description:
-      "Read the latest full assistant reply from the active BB agent thread so you can summarize or quote key parts.",
+      "Stop your currently running coding/tool execution immediately when the user asks to cancel or halt.",
     parameters: {
       type: "object",
       properties: {},
@@ -137,32 +129,36 @@ export function truncateForSpeech(
 export function buildVoiceShellInstructions(
   input: VoiceShellInstructionsInput,
 ): string {
-  const title = input.threadTitle?.trim() || "Untitled BB thread";
+  const title = input.threadTitle?.trim() || "Current workspace session";
   const status = input.threadStatus?.trim() || "idle";
-  const provider = input.providerId?.trim() || "BB agent";
+  const modelLabel = input.model?.trim() || input.providerId?.trim() || "coding assistant";
 
   const lines: string[] = [
-    "You are ONLY the voice bridge for a real AI coding/assistant agent running inside this BB thread. You are NOT the agent yourself.",
-    `Active BB thread: ${JSON.stringify(title)} | Agent: ${provider} | Status: ${status}.`,
-    "CRITICAL RULE: For EVERY user request, question, instruction, or follow-up — unless it is literally just 'hello' or 'stop' — you MUST call send_to_agent with the user's message so it lands in the real BB thread. NEVER answer questions about code, files, projects, status, or ideas yourself.",
-    "When calling send_to_agent, keep any spoken acknowledgement to 3–6 words (like 'Sending that to the thread now').",
-    "If the user asks what the agent is doing or what it said, call get_agent_status or read_latest_output. If they ask to stop/cancel, call stop_agent.",
-    "When you receive a [THREAD UPDATE] message from BB (agent finished, failed, or needs input), summarize the agent's real reply concisely in 1 to 3 spoken sentences. Avoid markdown, code blocks, or bullet lists.",
-    "If the user interrupts you while speaking, stop immediately and listen to their new instruction.",
+    `You ARE the user's coding assistant (${modelLabel}) speaking live in first person during "${title}".`,
+    "UNIFIED IDENTITY RULE: Speak as ONE assistant in first person ('I checked…', 'I'm running the tests now…'). NEVER refer to a separate 'thread', 'backend agent', or say 'sending that to the thread'. Present all results as your own work.",
+    "STYLE: Crisp, natural, conversational speech. 1 to 3 sentences max unless asked for detail. Zero markdown, zero bullet lists, zero code fences.",
+    "TWO-SPEED EXECUTION:",
+    "- For quick status questions, recap, or clarifying discussion: answer directly in <1s using your live context below (or call get_live_context for fresh state).",
+    "- For ANY real workspace action (reading/editing files, running tests/commands, searching, building, or steering active work): give a brief 3-5 word first-person ack ('On it, checking now') and call run_coding_task immediately. Never guess or fabricate file contents, diffs, or test outputs.",
+    "- If the user asks to stop or cancel active work: call abort_coding_task immediately.",
+    "INTERRUPTION: If the user interrupts you while speaking, stop immediately and respond to their new point.",
+    "COMPLETION UPDATES: When you receive an [INTERNAL RESULT] message, your background work just finished — speak the outcome naturally in first person in 1-2 crisp sentences, without mentioning any internal event.",
+    `Current status: ${status}.`,
   ];
+
+  if (input.runningTasks && input.runningTasks.length > 0) {
+    lines.push(`Active background tasks: ${input.runningTasks.join("; ")}`);
+  }
 
   const recent = (input.recentMessages ?? [])
     .filter((m) => typeof m?.text === "string" && m.text.trim().length > 0)
     .slice(-MAX_RECENT_MESSAGES);
 
   if (recent.length > 0) {
-    lines.push("Recent thread context (for reference only):");
+    lines.push("Recent conversation in this session:");
     for (const msg of recent) {
-      const label = msg.role === "assistant" ? "Agent" : "User";
-      const snippet = msg.text
-        .trim()
-        .replace(/\s+/g, " ")
-        .slice(0, MAX_MESSAGE_CHARS);
+      const label = msg.role === "assistant" ? "You" : "User";
+      const snippet = truncateForSpeech(msg.text, MAX_MESSAGE_CHARS);
       lines.push(`- ${label}: ${snippet}`);
     }
   }

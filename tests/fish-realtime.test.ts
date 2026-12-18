@@ -28,21 +28,24 @@ describe("fish-realtime helpers", () => {
     expect(sanitizeFishVoiceId(null)).toBeUndefined();
   });
 
-  it("builds strict voice-shell instructions with recent thread context", () => {
+  it("builds unified first-person instructions with recent thread context", () => {
     const prompt = buildVoiceShellInstructions({
       threadTitle: "Fix flaky auth test",
       threadStatus: "idle",
       providerId: "claude-code",
+      runningTasks: ["vitest run"],
       recentMessages: [
         { role: "user", text: "Can you check why login.test.ts failed?" },
         { role: "assistant", text: "Looking into the session cookie helper." },
       ],
     });
     expect(prompt).toContain("Fix flaky auth test");
-    expect(prompt).toContain("send_to_agent");
-    expect(prompt).toContain("[THREAD UPDATE]");
+    expect(prompt).toContain("run_coding_task");
+    expect(prompt).toContain("get_live_context");
+    expect(prompt).toContain("[INTERNAL RESULT]");
+    expect(prompt).toContain("vitest run");
     expect(prompt).toContain("- User: Can you check why login.test.ts failed?");
-    expect(prompt).toContain("- Agent: Looking into the session cookie helper.");
+    expect(prompt).toContain("- You: Looking into the session cookie helper.");
   });
 
   it("builds OpenAI Realtime GA session.update event with BB bridge tools", () => {
