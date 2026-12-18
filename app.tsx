@@ -476,8 +476,13 @@ function VoiceOverlayBar() {
               const filter =
                 args.filter === "running" ? "running" : "all";
               const query =
-                typeof args.query === "string" ? args.query : undefined;
-              const res = await rpc.call("listThreads", { filter, query });
+                typeof args.query === "string" && args.query.trim()
+                  ? args.query.trim()
+                  : undefined;
+              const res = await rpc.call("listThreads", {
+                filter,
+                ...(query ? { query } : {}),
+              });
               output = {
                 ok: true,
                 currentThreadId,
@@ -485,18 +490,22 @@ function VoiceOverlayBar() {
               };
             } else if (name === "switch_thread") {
               const nextThreadId =
-                typeof args.threadId === "string" ? args.threadId.trim() : undefined;
+                typeof args.threadId === "string" && args.threadId.trim()
+                  ? args.threadId.trim()
+                  : undefined;
               const query =
-                typeof args.query === "string" ? args.query : undefined;
+                typeof args.query === "string" && args.query.trim()
+                  ? args.query.trim()
+                  : undefined;
               // Optimistic 0ms UI navigation when the exact threadId is already known from the thread map.
               if (nextThreadId && nextThreadId.startsWith("thr_")) {
                 activeThreadIdRef.current = nextThreadId;
                 navigate.toThread(nextThreadId);
               }
               const res = await rpc.call("switchThread", {
-                fromThreadId: currentThreadId,
-                threadId: nextThreadId,
-                query,
+                ...(currentThreadId ? { fromThreadId: currentThreadId } : {}),
+                ...(nextThreadId ? { threadId: nextThreadId } : {}),
+                ...(query ? { query } : {}),
               });
               activeThreadIdRef.current = res.threadId;
               controller.rebind(res.threadId, res.threadTitle);
@@ -704,7 +713,10 @@ function VoiceOverlayBar() {
     activeThreadIdRef.current = nextId;
     let aborted = false;
     void rpc
-      .call("switchThread", { fromThreadId: prevId, threadId: nextId })
+      .call("switchThread", {
+        ...(prevId ? { fromThreadId: prevId } : {}),
+        threadId: nextId,
+      })
       .then((res) => {
         if (aborted) return;
         controller.rebind(res.threadId, res.threadTitle);
@@ -953,8 +965,9 @@ function VoiceSettingsSection() {
     async (query: string, mine: boolean) => {
       setLoadingVoices(true);
       try {
+        const q = query.trim();
         const res = await rpc.call("searchVoices", {
-          query: query.trim() || undefined,
+          ...(q ? { query: q } : {}),
           mineOnly: mine,
         });
         setVoices(res.voices);

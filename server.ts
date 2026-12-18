@@ -1341,10 +1341,18 @@ export default async function plugin(bb: BbPluginApi) {
               : new TextDecoder().decode(data);
           if (!text.includes('"input_audio_buffer.append"')) {
             try {
-              const evt = JSON.parse(text) as { type?: unknown; item?: { type?: unknown } };
+              const evt = JSON.parse(text) as {
+                type?: unknown;
+                item?: { type?: unknown; output?: unknown };
+              };
               if (typeof evt.type === "string") {
+                const extra =
+                  evt.item?.type === "function_call_output" &&
+                  typeof evt.item.output === "string"
+                    ? ` output=${evt.item.output.slice(0, 140)}`
+                    : "";
                 bb.log.info(
-                  `[ws:out] ${evt.type}${evt.item?.type ? ` (${String(evt.item.type)})` : ""}`,
+                  `[ws:out] ${evt.type}${evt.item?.type ? ` (${String(evt.item.type)})` : ""}${extra}`,
                 );
               }
             } catch {
