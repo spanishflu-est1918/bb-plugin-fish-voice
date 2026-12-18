@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import {
   definePluginApp,
   useBbNavigate,
+  useComposer,
   useRealtime,
   useRpc,
 } from "@get-bb/plugin-sdk/app";
@@ -834,34 +835,83 @@ function VoiceSettingsSection() {
   );
 }
 
+function ComposerLiveVoiceAction() {
+  const composer = useComposer();
+  const { target, mode } = useVoiceControllerState();
+
+  if (composer.scope.kind !== "thread") return null;
+  const { threadId } = composer.scope;
+  const isActiveOnThisThread =
+    target?.threadId === threadId && mode !== "idle";
+
+  return (
+    <Button
+      type="button"
+      variant={isActiveOnThisThread ? "secondary" : "ghost"}
+      size="icon"
+      className={cn(
+        "size-8 rounded-lg text-muted-foreground hover:text-foreground",
+        isActiveOnThisThread &&
+          mode === "live" &&
+          "bg-emerald-500/15 text-emerald-500 hover:bg-emerald-500/25 hover:text-emerald-400",
+        isActiveOnThisThread &&
+          mode === "error" &&
+          "bg-destructive/15 text-destructive hover:bg-destructive/25",
+      )}
+      aria-label={
+        isActiveOnThisThread
+          ? "End Fish Audio live voice"
+          : "Start Fish Audio live voice"
+      }
+      aria-pressed={isActiveOnThisThread}
+      onClick={() => {
+        unlockIosAudio(null);
+        if (isActiveOnThisThread) {
+          controller.close();
+        } else {
+          controller.start(threadId);
+        }
+      }}
+    >
+      <Icon
+        name={isActiveOnThisThread ? "MicOff" : "AudioLines"}
+        className="size-4"
+      />
+    </Button>
+  );
+}
+
 export default definePluginApp((app) => {
-  app.slots.experimental_threadAction({
+  app.composer.customize({
     id: "live-voice",
-    title: "Live Voice",
-    icon: "Mic",
-    group: "fish-voice",
-    placement: "header",
-    useData: () => useVoiceControllerState(),
-    item: ({ thread, data }) => {
-      const isActiveOnThisThread =
-        data.target?.threadId === thread.id && data.mode !== "idle";
-      return {
-        label: isActiveOnThisThread ? "End Voice" : "Live Voice",
-        detail: isActiveOnThisThread
-          ? "Stop live Fish Audio voice session"
-          : "Talk live to this thread (<500ms full-duplex voice)",
-        icon: isActiveOnThisThread ? "MicOff" : "Mic",
-        variant: isActiveOnThisThread ? "destructive" : undefined,
-        run: () => {
+    scopes: ["thread"],
+    actions: [
+      {
+        id: "toggle-live-voice",
+        component: ComposerLiveVoiceAction,
+      },
+    ],
+    plusMenu: [
+      {
+        id: "live-voice",
+        label: "Live Voice",
+        description: "Talk live to this thread (<500ms full-duplex)",
+        icon: "AudioLines",
+        run: ({ composer }) => {
+          if (composer.scope.kind !== "thread") return;
           unlockIosAudio(null);
-          if (isActiveOnThisThread) {
+          const { threadId } = composer.scope;
+          if (
+            controller.target?.threadId === threadId &&
+            controller.mode !== "idle"
+          ) {
             controller.close();
           } else {
-            controller.start(thread.id);
+            controller.start(threadId);
           }
         },
-      };
-    },
+      },
+    ],
   });
 
   app.slots.experimental_appOverlay({

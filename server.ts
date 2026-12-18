@@ -9,6 +9,8 @@ import {
   FISH_REALTIME_MODEL,
   FISH_REALTIME_WS_URL,
   FishTokenMintError,
+  OPENROUTER_FISH_REALTIME_MODEL,
+  OPENROUTER_REALTIME_WS_URL,
   buildSessionUpdateEvent,
   buildVoiceShellInstructions,
   estimateSessionCostUsd,
@@ -16,6 +18,7 @@ import {
   sanitizeFishVoiceId,
   truncateForSpeech,
   type RealtimeMessageContext,
+  type VoiceProvider,
 } from "./src/fish-realtime.js";
 
 export const VOICE_THREAD_CHANNEL = "voice:thread";
@@ -50,6 +53,7 @@ export const rpcContract = defineRpcContract({
   status: {
     input: z.null(),
     output: z.object({
+      provider: z.enum(["openrouter", "fish-audio"]),
       configured: z.boolean(),
       defaultVoiceId: z.string(),
       idleTimeoutSec: z.number(),
@@ -195,9 +199,24 @@ function extractRecentMessages(timeline: unknown): RealtimeMessageContext[] {
 
 export default async function plugin(bb: BbPluginApi) {
   const settings = bb.settings.define({
+    provider: {
+      type: "select",
+      label: "Realtime Provider",
+      options: ["openrouter", "fish-audio"],
+      experimental_optionLabels: {
+        openrouter: "OpenRouter (fish-audio/realtime-1-mini)",
+        "fish-audio": "Fish Audio Direct (realtime-1-mini)",
+      },
+      default: "openrouter",
+    },
+    openrouterApiKey: {
+      type: "string",
+      label: "OpenRouter API key",
+      secret: true,
+    },
     fishApiKey: {
       type: "string",
-      label: "Fish Audio API key",
+      label: "Fish Audio API key (optional, for Direct provider)",
       secret: true,
     },
     defaultVoiceId: {
@@ -233,10 +252,34 @@ export default async function plugin(bb: BbPluginApi) {
 
   const attachedThreads = new Map<string, number>();
 
+  function resolveProviderConfig(cfg: Awaited<ReturnType<typeof settings.get>>): {
+    provider: VoiceProvider;
+    apiKey: string;
+    model: string;
+    upstreamWsUrl: string;
+  } {
+    const provider: VoiceProvider =
+      cfg.provider === "fish-audio" ? "fish-audio" : "openrouter";
+    if (provider === "openrouter") {
+      return {
+        provider,
+        apiKey: cfg.openrouterApiKey?.trim() ?? "",
+        model: OPENROUTER_FISH_REALTIME_MODEL,
+        upstreamWsUrl: OPENROUTER_REALTIME_WS_URL,
+      };
+    }
+    return {
+      provider,
+      apiKey: cfg.fishApiKey?.trim() ?? "",
+      model: FISH_REALTIME_MODEL,
+      upstreamWsUrl: FISH_REALTIME_WS_URL,
+    };
+  }
+
   const initialCfg = await settings.get();
-  if (!initialCfg.fishApiKey?.trim()) {
+  if (!resolveProviderConfig(initialCfg).apiKey) {
     bb.status.needsConfiguration(
-      "Set your Fish Audio API key in Settings → Fish Voice or run `bb plugin config fish-voice set fishApiKey <key>`.",
+      "Set openrouterApiKey (or fishApiKey) in Settings → Fish Voice.",
     );
   }
 
@@ -311,12 +354,14 @@ export default async function plugin(bb: BbPluginApi) {
   bb.rpc.register(rpcContract, {
     async status() {
       const cfg = await settings.get();
+      const resolved = resolveProviderConfig(cfg);
       const usage = await readTodayUsage();
       const todayEstimatedCostUsd = Number(
         estimateSessionCostUsd(usage.seconds).toFixed(4),
       );
       return {
-        configured: Boolean(cfg.fishApiKey?.trim()),
+        provider: resolved.provider,
+        configured: Boolean(resolved.apiKey),
         defaultVoiceId: cfg.defaultVoiceId.trim(),
         idleTimeoutSec: cfg.idleTimeoutSec,
         mutePauseSec: cfg.mutePauseSec,
@@ -331,12 +376,14 @@ export default async function plugin(bb: BbPluginApi) {
 
     async createSession({ threadId, voiceId }) {
       const cfg = await settings.get();
-      const apiKey = cfg.fishApiKey?.trim();
-      if (!apiKey) {
+      const resolved = resolveProviderConfig(cfg);
+      if (!resolved.apiKey) {
         throw new experimental_PluginRpcRefusal({
           code: "invalid",
           message:
-            "Fish Audio API key is not configured. Set fishApiKey in Fish Voice settings.",
+            resolved.provider === "openrouter"
+              ? "OpenRouter API key is not configured. Set openrouterApiKey in Fish Voice settings."
+              : "Fish Audio API key is not configured. Set fishApiKey in Fish Voice settings.",
         });
       }
 
@@ -375,34 +422,36 @@ export default async function plugin(bb: BbPluginApi) {
         sanitizeFishVoiceId(voiceId) ??
         sanitizeFishVoiceId(cfg.defaultVoiceId);
 
-      let transport: "direct" | "relay" = "direct";
-      let wsUrl = FISH_REALTIME_WS_URL;
+      let transport: "direct" | "relay" = "relay";
+      let wsUrl = `/api/v1/plugins/${bb.pluginId}/http/realtime`;
       let token: string | undefined;
       let expiresAt: string | undefined;
 
-      try {
-        const minted = await mintFishRealtimeToken(apiKey, {
-          maxSessionDurationSeconds: cfg.maxSessionSec,
-          ttlSeconds: 120,
-        });
-        token = minted.token;
-        expiresAt = minted.expiresAt;
-      } catch (err) {
-        if (
-          err instanceof FishTokenMintError &&
-          (err.code === "classic_key_cannot_mint" || err.status === 403)
-        ) {
-          // Classic Fish Audio API keys cannot mint ephemeral tokens; relay through BB's authenticated WS.
-          transport = "relay";
-          wsUrl = `/api/v1/plugins/${bb.pluginId}/http/realtime`;
-        } else {
-          throw err;
+      if (resolved.provider === "fish-audio") {
+        try {
+          const minted = await mintFishRealtimeToken(resolved.apiKey, {
+            maxSessionDurationSeconds: cfg.maxSessionSec,
+            ttlSeconds: 120,
+          });
+          transport = "direct";
+          wsUrl = FISH_REALTIME_WS_URL;
+          token = minted.token;
+          expiresAt = minted.expiresAt;
+        } catch (err) {
+          if (
+            !(
+              err instanceof FishTokenMintError &&
+              (err.code === "classic_key_cannot_mint" || err.status === 403)
+            )
+          ) {
+            throw err;
+          }
         }
       }
 
       attachedThreads.set(threadId, Date.now());
       bb.log.info(
-        `Prepared Fish Realtime session (${transport}) for thread ${threadId}`,
+        `Prepared ${resolved.provider} Realtime session (${transport}) for thread ${threadId}`,
       );
 
       return {
@@ -410,13 +459,14 @@ export default async function plugin(bb: BbPluginApi) {
         wsUrl,
         ...(token ? { token } : {}),
         ...(expiresAt ? { expiresAt } : {}),
-        model: FISH_REALTIME_MODEL,
+        model: resolved.model,
         threadId,
         threadTitle: thread.title || "Untitled thread",
         threadStatus: thread.status,
         sessionUpdate: buildSessionUpdateEvent({
           instructions,
           voice: resolvedVoice,
+          model: resolved.model,
         }),
         guardrails: {
           idleTimeoutSec: cfg.idleTimeoutSec,
@@ -493,11 +543,13 @@ export default async function plugin(bb: BbPluginApi) {
       const [command] = argv.filter((arg) => arg !== "--json");
       if (!command || command === "status") {
         const cfg = await settings.get();
+        const resolved = resolveProviderConfig(cfg);
         const usage = await readTodayUsage();
         const cost = Number(estimateSessionCostUsd(usage.seconds).toFixed(4));
         const info = {
-          configured: Boolean(cfg.fishApiKey?.trim()),
-          model: FISH_REALTIME_MODEL,
+          provider: resolved.provider,
+          configured: Boolean(resolved.apiKey),
+          model: resolved.model,
           defaultVoiceId: cfg.defaultVoiceId.trim() || "(default)",
           idleTimeoutSec: cfg.idleTimeoutSec,
           mutePauseSec: cfg.mutePauseSec,
@@ -513,8 +565,8 @@ export default async function plugin(bb: BbPluginApi) {
         return {
           exitCode: 0,
           stdout: [
-            `Fish Voice (${FISH_REALTIME_MODEL})`,
-            `  Configured:       ${info.configured ? "yes" : "no (run: bb plugin config fish-voice set fishApiKey <key>)"}`,
+            `Fish Voice (${info.provider} · ${info.model})`,
+            `  Configured:       ${info.configured ? "yes" : "no (set openrouterApiKey or fishApiKey in Settings → Fish Voice)"}`,
             `  Default voice:    ${info.defaultVoiceId}`,
             `  Guardrails:       idle ${info.idleTimeoutSec}s | mute-pause ${info.mutePauseSec}s | cap ${info.maxSessionSec}s`,
             `  Today's usage:    ${info.todayUsedSeconds}s (~$${info.todayEstimatedCostUsd.toFixed(2)} / $${info.dailyBudgetUsd.toFixed(2)} cap)`,
@@ -541,23 +593,31 @@ export default async function plugin(bb: BbPluginApi) {
       return {
         onOpen(clientSocket) {
           void settings.get().then((cfg) => {
-            const apiKey = cfg.fishApiKey?.trim();
-            if (!apiKey) {
+            const resolved = resolveProviderConfig(cfg);
+            if (!resolved.apiKey) {
               clientSocket.send(
                 JSON.stringify({
                   type: "error",
                   error: {
-                    message: "Fish Audio API key is not configured.",
+                    message:
+                      resolved.provider === "openrouter"
+                        ? "OpenRouter API key is not configured."
+                        : "Fish Audio API key is not configured.",
                   },
                 }),
               );
-              clientSocket.close(1008, "Missing Fish Audio API key");
+              clientSocket.close(1008, "Missing API key");
               return;
             }
 
-            const ws = new WebSocket(FISH_REALTIME_WS_URL, {
-              headers: { Authorization: `Bearer ${apiKey}` },
-            });
+            const headers: Record<string, string> = {
+              Authorization: `Bearer ${resolved.apiKey}`,
+            };
+            if (resolved.provider === "openrouter") {
+              headers["X-OpenRouter-Title"] = "BB Fish Voice";
+            }
+
+            const ws = new WebSocket(resolved.upstreamWsUrl, { headers });
             upstream = ws;
             activeRelays.add(ws);
 
@@ -581,8 +641,10 @@ export default async function plugin(bb: BbPluginApi) {
               const code = res.statusCode ?? 502;
               const message =
                 code === 402
-                  ? "Fish Audio account balance is empty (HTTP 402). Top up at https://fish.audio/app/developers/billing."
-                  : `Fish Audio Realtime rejected connection (HTTP ${code}).`;
+                  ? resolved.provider === "openrouter"
+                    ? "OpenRouter credits are empty (HTTP 402). Top up at https://openrouter.ai/settings/credits."
+                    : "Fish Audio account balance is empty (HTTP 402). Top up at https://fish.audio/app/developers/billing."
+                  : `${resolved.provider} Realtime rejected connection (HTTP ${code}).`;
               try {
                 clientSocket.send(
                   JSON.stringify({ type: "error", error: { message, code } }),

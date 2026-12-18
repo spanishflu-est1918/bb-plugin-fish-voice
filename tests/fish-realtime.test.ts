@@ -49,6 +49,7 @@ describe("fish-realtime helpers", () => {
     const evt = buildSessionUpdateEvent({
       instructions: "Test instructions",
       voice: "0123456789abcdef0123456789abcdef",
+      model: FISH_REALTIME_MODEL,
     });
     expect(evt.type).toBe("session.update");
     expect(evt.session.model).toBe(FISH_REALTIME_MODEL);

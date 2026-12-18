@@ -1,8 +1,12 @@
 export const FISH_REALTIME_MODEL = "realtime-1-mini";
+export const OPENROUTER_FISH_REALTIME_MODEL = "fish-audio/realtime-1-mini";
 export const FISH_REALTIME_WS_URL = `wss://api.fish.audio/v1/realtime?model=${FISH_REALTIME_MODEL}`;
+export const OPENROUTER_REALTIME_WS_URL = `wss://openrouter.ai/api/alpha/realtime?model=${encodeURIComponent(OPENROUTER_FISH_REALTIME_MODEL)}`;
 export const FISH_AUTH_TOKENS_URL = "https://api.fish.audio/v1/auth/tokens";
 export const FISH_REALTIME_SAMPLE_RATE = 24_000;
 export const FISH_COST_PER_MIN_USD = 0.02;
+
+export type VoiceProvider = "openrouter" | "fish-audio";
 
 export interface RealtimeMessageContext {
   role: "user" | "assistant";
@@ -172,13 +176,14 @@ export function buildVoiceShellInstructions(
 export function buildSessionUpdateEvent(options: {
   instructions: string;
   voice?: string | null;
+  model?: string;
   tools?: FishRealtimeToolDefinition[];
 }): FishSessionUpdateEvent {
   const voice = sanitizeFishVoiceId(options.voice);
   return {
     type: "session.update",
     session: {
-      model: FISH_REALTIME_MODEL,
+      model: options.model ?? OPENROUTER_FISH_REALTIME_MODEL,
       instructions: options.instructions,
       ...(voice ? { voice } : {}),
       tools: options.tools ?? FISH_VOICE_TOOLS,
