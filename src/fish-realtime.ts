@@ -62,8 +62,8 @@ export interface FishSessionUpdateEvent {
   };
 }
 
-const MAX_RECENT_MESSAGES = 10;
-const MAX_MESSAGE_CHARS = 420;
+const MAX_RECENT_MESSAGES = 6;
+const MAX_MESSAGE_CHARS = 260;
 const FISH_VOICE_ID_RE = /^[a-f0-9]{32}$/i;
 
 // Two-speed toolset: fast read-only context lookup vs async coding execution.
@@ -204,7 +204,7 @@ export function buildVoiceShellInstructions(
     lines.push(
       "Live BB thread map (pass exact threadId to switch_thread to navigate immediately):",
     );
-    for (const t of input.availableThreads.slice(0, 20)) {
+    for (const t of input.availableThreads.slice(0, 15)) {
       const currentMark =
         input.threadId && t.id === input.threadId ? " [CURRENT]" : "";
       const proj = t.projectName ? `${t.projectName} / ` : "";

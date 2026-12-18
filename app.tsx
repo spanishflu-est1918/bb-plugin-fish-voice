@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   definePluginApp,
+  useBbContext,
   useBbNavigate,
   useComposer,
   useRealtime,
@@ -96,6 +97,7 @@ function formatDuration(totalSeconds: number): string {
 
 function VoiceOverlayBar() {
   const { target, mode, sessionNonce } = useVoiceControllerState();
+  const bbContext = useBbContext();
   const rpc = useRpc<typeof rpcContract>();
   const navigate = useBbNavigate();
 
@@ -246,6 +248,19 @@ function VoiceOverlayBar() {
       (raw: unknown) => {
         if (!raw || typeof raw !== "object") return;
         const evt = raw as VoiceThreadEventPayload;
+        if (evt.kind === "other_thread_alert") {
+          if (activeThreadIdRef.current && evt.threadId !== activeThreadIdRef.current) {
+            touchActivity();
+            const what =
+              evt.reason === "interaction_pending"
+                ? `needs your approval (${evt.detail})`
+                : `hit an error (${evt.detail})`;
+            enqueueWhenIdle(
+              `[INTERNAL RESULT] Heads up: another thread "${evt.threadTitle}" (${evt.threadId}) ${what}. Mention this briefly in one sentence and ask if the user wants to switch there.`,
+            );
+          }
+          return;
+        }
         if (!activeThreadIdRef.current || evt.threadId !== activeThreadIdRef.current) {
           return;
         }
@@ -376,6 +391,17 @@ function VoiceOverlayBar() {
         }, 8_000);
 
         let sessionConfigured = false;
+        let fallbackConfigTimer: number | null = null;
+        const applyInitialSessionUpdate = () => {
+          if (sessionConfigured || cancelled) return;
+          sessionConfigured = true;
+          if (fallbackConfigTimer !== null) {
+            window.clearTimeout(fallbackConfigTimer);
+            fallbackConfigTimer = null;
+          }
+          ws.send(JSON.stringify(session.sessionUpdate));
+        };
+
         ws.onopen = () => {
           window.clearTimeout(connectTimer);
           if (cancelled) {
@@ -386,8 +412,8 @@ function VoiceOverlayBar() {
           lastActivityMsRef.current = Date.now();
           controller.setMode("live");
           setActivityNote("Syncing thread context…");
-          ws.send(JSON.stringify(session.sessionUpdate));
-          sessionConfigured = true;
+          // Wait for session.created (GA protocol), with 1.2s fallback.
+          fallbackConfigTimer = window.setTimeout(applyInitialSessionUpdate, 1200);
         };
 
         const handleToolCall = async (
@@ -527,9 +553,8 @@ function VoiceOverlayBar() {
           }
           const type = typeof msg.type === "string" ? msg.type : "";
 
-          if (type === "session.created" && !sessionConfigured) {
-            ws.send(JSON.stringify(session.sessionUpdate));
-            sessionConfigured = true;
+          if (type === "session.created") {
+            applyInitialSessionUpdate();
           } else if (type === "session.updated") {
             setActivityNote("Live · speak anytime");
           } else if (type === "response.created") {
@@ -663,6 +688,35 @@ function VoiceOverlayBar() {
     teardownTransport,
     touchActivity,
   ]);
+
+  // Automatic UI -> Voice sync: whenever the user clicks a different thread in BB while Live Voice is active,
+  // seamlessly follow them there without dropping the call.
+  useEffect(() => {
+    const nextId = bbContext.threadId;
+    if (
+      mode !== "live" ||
+      !nextId ||
+      nextId === activeThreadIdRef.current
+    ) {
+      return;
+    }
+    const prevId = activeThreadIdRef.current ?? undefined;
+    activeThreadIdRef.current = nextId;
+    let aborted = false;
+    void rpc
+      .call("switchThread", { fromThreadId: prevId, threadId: nextId })
+      .then((res) => {
+        if (aborted) return;
+        controller.rebind(res.threadId, res.threadTitle);
+        setAgentWorking(res.threadStatus === "active");
+        setActivityNote(`Following ${res.threadTitle}`);
+        sendWsJson(res.sessionUpdate);
+      })
+      .catch(() => {});
+    return () => {
+      aborted = true;
+    };
+  }, [bbContext.threadId, mode, rpc, sendWsJson]);
 
   // Background-tab / screen-lock anti-burn guardrail.
   useEffect(() => {

@@ -32,7 +32,14 @@ export type VoiceThreadEventPayload =
       summary: string;
     }
   | { kind: "failed"; threadId: string; error: string }
-  | { kind: "interaction_pending"; threadId: string; title: string };
+  | { kind: "interaction_pending"; threadId: string; title: string }
+  | {
+      kind: "other_thread_alert";
+      threadId: string;
+      threadTitle: string;
+      reason: "failed" | "interaction_pending";
+      detail: string;
+    };
 
 const sessionUpdateSchema = z.object({
   type: z.literal("session.update"),
@@ -518,28 +525,53 @@ export default async function plugin(bb: BbPluginApi) {
   });
 
   bb.events.on("thread.failed", ({ thread, error }) => {
-    if (!attachedThreads.has(thread.id)) return;
-    const payload: VoiceThreadEventPayload = {
-      kind: "failed",
-      threadId: thread.id,
-      error: truncateForSpeech(error ?? "The agent turn failed.", 300),
-    };
-    bb.realtime.publish(VOICE_THREAD_CHANNEL, payload);
+    if (attachedThreads.size === 0) return;
+    const detail = truncateForSpeech(error ?? "The agent turn failed.", 240);
+    if (attachedThreads.has(thread.id)) {
+      const payload: VoiceThreadEventPayload = {
+        kind: "failed",
+        threadId: thread.id,
+        error: detail,
+      };
+      bb.realtime.publish(VOICE_THREAD_CHANNEL, payload);
+    } else {
+      const payload: VoiceThreadEventPayload = {
+        kind: "other_thread_alert",
+        threadId: thread.id,
+        threadTitle: thread.title || "Another thread",
+        reason: "failed",
+        detail,
+      };
+      bb.realtime.publish(VOICE_THREAD_CHANNEL, payload);
+    }
   });
 
   bb.events.on("interaction.pending", ({ thread, interaction }) => {
-    if (!attachedThreads.has(thread.id)) return;
+    if (attachedThreads.size === 0) return;
     const payloadObj = interaction.payload as { title?: unknown } | undefined;
-    const title =
+    const title = truncateForSpeech(
       typeof payloadObj?.title === "string"
         ? payloadObj.title
-        : "The agent is waiting for your input.";
-    const payload: VoiceThreadEventPayload = {
-      kind: "interaction_pending",
-      threadId: thread.id,
-      title: truncateForSpeech(title, 240),
-    };
-    bb.realtime.publish(VOICE_THREAD_CHANNEL, payload);
+        : "Waiting for your input.",
+      200,
+    );
+    if (attachedThreads.has(thread.id)) {
+      const payload: VoiceThreadEventPayload = {
+        kind: "interaction_pending",
+        threadId: thread.id,
+        title,
+      };
+      bb.realtime.publish(VOICE_THREAD_CHANNEL, payload);
+    } else {
+      const payload: VoiceThreadEventPayload = {
+        kind: "other_thread_alert",
+        threadId: thread.id,
+        threadTitle: thread.title || "Another thread",
+        reason: "interaction_pending",
+        detail: title,
+      };
+      bb.realtime.publish(VOICE_THREAD_CHANNEL, payload);
+    }
   });
 
   async function readProjectVoices(): Promise<Record<string, VoiceOverrideEntry>> {
