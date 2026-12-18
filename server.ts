@@ -274,27 +274,67 @@ const CURATED_FISH_PRESETS: Array<{
     isMine: false,
   },
   {
-    id: "711cf3ed00ab441a8f54a45058047b7a",
-    title: "Verity",
-    description: "Energetic, friendly male conversational voice.",
+    id: "e47ccbcdcf4642f2b4b2174e3938cca7",
+    title: "AI Assistant",
+    description: "Clear, crisp, neutral assistant voice.",
     sampleUrl:
-      "https://platform.r2.fish.audio/task/2e3ba59461ca46a5bc5056e1a6af0ac8.mp3",
+      "https://platform.r2.fish.audio/task/a0c5085caaf84862b0f4dd80e9fe5d6f.mp3",
+    isMine: false,
+  },
+  {
+    id: "b233b95443144019bf4f9581284a1055",
+    title: "Lisa (Clear Female)",
+    description: "Clear, conversational female voice for technical walk-throughs.",
+    sampleUrl:
+      "https://platform.r2.fish.audio/task/47efdc490ac243499089046a1f94c3a0.mp3",
     isMine: false,
   },
   {
     id: "933563129e564b19a115bedd57b7406a",
-    title: "Sarah",
-    description: "Clear, engaged female conversational speaker.",
+    title: "Sarah (Engaged Female)",
+    description: "Warm, engaged female conversational speaker.",
     sampleUrl:
       "https://platform.r2.fish.audio/task/4e204945670c460c86fdab57512cb308.mp3",
     isMine: false,
   },
   {
-    id: "8ec9973300874562962bbcb300f82213",
-    title: "Guyzo",
-    description: "Deep, confident male narrator voice.",
+    id: "1ec44051717d47c7a8cba49b7ec57950",
+    title: "Adriana (Warm Female)",
+    description: "Warm, natural conversational female voice.",
     sampleUrl:
-      "https://platform.r2.fish.audio/tasks/2026-08-30/f2a5d881409d41ae961a20893a78073f.mp3",
+      "https://platform.r2.fish.audio/task/ed32f026a1ed4f5dbf8c5f76afbca3dd.mp3",
+    isMine: false,
+  },
+  {
+    id: "d3887d0374974c69893468c3372740e9",
+    title: "Calm Conversational (Male)",
+    description: "Calm, clear, measured male voice.",
+    sampleUrl:
+      "https://platform.r2.fish.audio/tasks/2026-09-06/fd7eaf0ffd3f493ea4b5200bd1f69b06.mp3",
+    isMine: false,
+  },
+  {
+    id: "0568d1965123484c9a6275bbb18b8e95",
+    title: "Verity (Energetic Male)",
+    description: "Energetic, friendly young male assistant voice.",
+    sampleUrl:
+      "https://platform.r2.fish.audio/task/dedf6a184529412e949ecb6f866bea4b.mp3",
+    isMine: false,
+  },
+  {
+    id: "542fc7aab61e4561bae5ebd536d717c0",
+    title: "Conversational Narrator (Male)",
+    description: "Clear, engaging, professional male narrator.",
+    sampleUrl:
+      "https://platform.r2.fish.audio/task/0883e673cf354037a5a0c25563705f76.mp3",
+    isMine: false,
+  },
+  {
+    id: "0327fdb5da9e4fd782899a8058c8ae2b",
+    title: "Deep Narrator (Male)",
+    description: "Deep, authoritative, calm male voice.",
+    sampleUrl:
+      "https://platform.r2.fish.audio/task/fde911e7bc8744cf831edc31f5b2a495.mp3",
     isMine: false,
   },
 ];
@@ -578,15 +618,21 @@ export default async function plugin(bb: BbPluginApi) {
     },
 
     async searchVoices({ query, mineOnly }) {
+      const q = (query ?? "").trim();
+      // Default view (no search query and not Mine Only) always serves clean curated studio presets!
+      if (!q && !mineOnly) {
+        return { voices: CURATED_FISH_PRESETS, source: "presets" as const };
+      }
+
       const cfg = await settings.get();
       const fishKey = cfg.fishApiKey?.trim();
       if (!fishKey) {
-        const q = (query ?? "").trim().toLowerCase();
-        const filtered = q
+        const ql = q.toLowerCase();
+        const filtered = ql
           ? CURATED_FISH_PRESETS.filter(
               (v) =>
-                v.title.toLowerCase().includes(q) ||
-                v.description.toLowerCase().includes(q),
+                v.title.toLowerCase().includes(ql) ||
+                v.description.toLowerCase().includes(ql),
             )
           : CURATED_FISH_PRESETS;
         return { voices: filtered, source: "presets" as const };
@@ -594,10 +640,10 @@ export default async function plugin(bb: BbPluginApi) {
 
       const params = new URLSearchParams({
         page_size: "16",
-        sort_by: "task_count",
+        sort_by: "score",
       });
-      if (query?.trim()) {
-        params.set("title", query.trim());
+      if (q) {
+        params.set("title", q);
       } else {
         params.set("language", "en");
       }

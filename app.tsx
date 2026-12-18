@@ -1020,22 +1020,39 @@ function VoiceSettingsSection() {
       <div className="space-y-3 rounded-lg border border-border bg-card p-4 text-sm">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <div className="font-medium">Fish Audio Voice Picker</div>
+            <div className="font-medium">Voice Presets &amp; Fish Audio Library</div>
             <div className="text-xs text-muted-foreground">
-              {voiceSource === "fish-api"
-                ? "Live Fish Audio voice catalog — preview and pick your default voice."
-                : "Curated presets (add fishApiKey above to search the full Fish Audio catalog & your cloned voices)."}
+              {voiceSource === "presets"
+                ? "9 curated studio presets with instant audio preview — or search Fish Audio for any community/cloned voice."
+                : "Live Fish Audio search results — preview and click Use to set as default."}
             </div>
           </div>
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            className="h-7 text-xs"
-            onClick={() => void applyDefaultVoice("", "Reese (Default)")}
-          >
-            Reset to Default
-          </Button>
+          <div className="flex items-center gap-1.5">
+            {voiceSource !== "presets" ? (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="h-7 text-xs"
+                onClick={() => {
+                  setSearchQuery("");
+                  setMineOnly(false);
+                  void loadVoices("", false);
+                }}
+              >
+                Presets
+              </Button>
+            ) : null}
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              className="h-7 text-xs"
+              onClick={() => void applyDefaultVoice("", "Reese (Default)")}
+            >
+              Reset Default
+            </Button>
+          </div>
         </div>
 
         <form
