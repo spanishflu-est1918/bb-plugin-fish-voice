@@ -21,6 +21,7 @@ import {
 } from "./src/audio-engine";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
+import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
 
 const BAR_WEIGHTS = [0.6, 0.9, 1.0, 0.85, 0.55];
@@ -38,6 +39,7 @@ type ControllerListener = () => void;
 const controller = {
   target: null as ActiveVoiceTarget | null,
   mode: "idle" as VoiceModeState,
+  sessionNonce: 0,
   listeners: new Set<ControllerListener>(),
   subscribe(fn: ControllerListener) {
     this.listeners.add(fn);
@@ -51,6 +53,12 @@ const controller = {
   start(threadId: string, threadTitle = "Live Voice") {
     this.target = { threadId, threadTitle };
     this.mode = "connecting";
+    this.sessionNonce += 1;
+    this.emit();
+  },
+  /** Seamlessly rebind the live voice call to another thread without dropping the WS. */
+  rebind(threadId: string, threadTitle: string) {
+    this.target = { threadId, threadTitle };
     this.emit();
   },
   setTitle(threadTitle: string) {
@@ -76,6 +84,7 @@ function useVoiceControllerState() {
   return {
     target: controller.target,
     mode: controller.mode,
+    sessionNonce: controller.sessionNonce,
   };
 }
 
@@ -86,7 +95,7 @@ function formatDuration(totalSeconds: number): string {
 }
 
 function VoiceOverlayBar() {
-  const { target, mode } = useVoiceControllerState();
+  const { target, mode, sessionNonce } = useVoiceControllerState();
   const rpc = useRpc<typeof rpcContract>();
   const navigate = useBbNavigate();
 
@@ -398,6 +407,7 @@ function VoiceOverlayBar() {
           }
 
           let output: Record<string, unknown>;
+          const currentThreadId = activeThreadIdRef.current ?? target!.threadId;
           try {
             if (name === "run_coding_task") {
               const instruction =
@@ -410,7 +420,7 @@ function VoiceOverlayBar() {
                 setAgentWorking(true);
                 setActivityNote(`Working: "${instruction.slice(0, 48)}"`);
                 const res = await rpc.call("dispatchToThread", {
-                  threadId: target!.threadId,
+                  threadId: currentThreadId,
                   message: instruction,
                 });
                 output = {
@@ -421,12 +431,12 @@ function VoiceOverlayBar() {
               }
             } else if (name === "abort_coding_task") {
               setActivityNote("Stopping current task…");
-              await rpc.call("stopThread", { threadId: target!.threadId });
+              await rpc.call("stopThread", { threadId: currentThreadId });
               setAgentWorking(false);
               output = { ok: true, note: "Stopped the active work." };
             } else if (name === "get_live_context") {
               const st = await rpc.call("getThreadStatus", {
-                threadId: target!.threadId,
+                threadId: currentThreadId,
               });
               setAgentWorking(st.status === "active");
               output = {
@@ -435,6 +445,40 @@ function VoiceOverlayBar() {
                 runningTasks: st.runningTasks,
                 lastAssistantText: st.lastAssistantText || "(none yet)",
                 recentTurns: st.recentTurns,
+              };
+            } else if (name === "list_threads") {
+              const filter =
+                args.filter === "running" ? "running" : "all";
+              const query =
+                typeof args.query === "string" ? args.query : undefined;
+              const res = await rpc.call("listThreads", { filter, query });
+              output = {
+                ok: true,
+                currentThreadId,
+                threads: res.threads,
+              };
+            } else if (name === "switch_thread") {
+              const nextThreadId =
+                typeof args.threadId === "string" ? args.threadId : undefined;
+              const query =
+                typeof args.query === "string" ? args.query : undefined;
+              const res = await rpc.call("switchThread", {
+                fromThreadId: currentThreadId,
+                threadId: nextThreadId,
+                query,
+              });
+              activeThreadIdRef.current = res.threadId;
+              controller.rebind(res.threadId, res.threadTitle);
+              navigate.toThread(res.threadId);
+              setAgentWorking(res.threadStatus === "active");
+              setActivityNote(`Switched to ${res.threadTitle}`);
+              sendWsJson(res.sessionUpdate);
+              output = {
+                ok: true,
+                threadId: res.threadId,
+                threadTitle: res.threadTitle,
+                status: res.threadStatus,
+                note: "Navigated BB UI and rebound this live voice session to the new thread.",
               };
             } else {
               output = { ok: false, error: `Unknown tool: ${name}` };
@@ -594,9 +638,10 @@ function VoiceOverlayBar() {
       teardownTransport(true);
     };
   }, [
-    target?.threadId,
+    sessionNonce,
     reconnectNonce,
     rpc,
+    navigate,
     pauseSession,
     sendWsJson,
     teardownTransport,
@@ -784,71 +829,388 @@ function VoiceOverlayBar() {
   );
 }
 
+interface VoiceCatalogItem {
+  id: string;
+  title: string;
+  description: string;
+  sampleUrl: string | null;
+  isMine: boolean;
+}
+
+interface ProjectVoiceItem {
+  projectId: string;
+  projectName: string;
+  voiceId: string;
+  voiceName: string;
+}
+
 function VoiceSettingsSection() {
   const rpc = useRpc<typeof rpcContract>();
   const [status, setStatus] = useState<{
+    provider: "openrouter" | "fish-audio";
     configured: boolean;
+    hasFishCatalogKey: boolean;
+    defaultVoiceId: string;
+    defaultVoiceName: string;
     todayUsedSeconds: number;
     todayEstimatedCostUsd: number;
     dailyBudgetUsd: number;
     idleTimeoutSec: number;
     attachedThreadIds: string[];
   } | null>(null);
+  const [voices, setVoices] = useState<VoiceCatalogItem[]>([]);
+  const [voiceSource, setVoiceSource] = useState<"fish-api" | "presets">("presets");
+  const [loadingVoices, setLoadingVoices] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [mineOnly, setMineOnly] = useState(false);
+  const [customId, setCustomId] = useState("");
+  const [projects, setProjects] = useState<ProjectVoiceItem[]>([]);
+  const [playingId, setPlayingId] = useState<string | null>(null);
+  const previewAudioRef = useRef<HTMLAudioElement | null>(null);
 
-  useEffect(() => {
+  const refreshStatus = useCallback(() => {
     void rpc.call("status").then(setStatus).catch(() => {});
   }, [rpc]);
 
+  const refreshProjects = useCallback(() => {
+    void rpc
+      .call("listProjectVoices")
+      .then((res) => setProjects(res.projects))
+      .catch(() => {});
+  }, [rpc]);
+
+  const loadVoices = useCallback(
+    async (query: string, mine: boolean) => {
+      setLoadingVoices(true);
+      try {
+        const res = await rpc.call("searchVoices", {
+          query: query.trim() || undefined,
+          mineOnly: mine,
+        });
+        setVoices(res.voices);
+        setVoiceSource(res.source);
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : "Failed to load Fish Audio voices");
+      } finally {
+        setLoadingVoices(false);
+      }
+    },
+    [rpc],
+  );
+
+  useEffect(() => {
+    refreshStatus();
+    refreshProjects();
+    void loadVoices("", false);
+    return () => {
+      if (previewAudioRef.current) {
+        previewAudioRef.current.pause();
+        previewAudioRef.current = null;
+      }
+    };
+  }, [refreshStatus, refreshProjects, loadVoices]);
+
+  const togglePreview = (voice: VoiceCatalogItem) => {
+    if (!voice.sampleUrl) return;
+    if (playingId === voice.id && previewAudioRef.current) {
+      previewAudioRef.current.pause();
+      previewAudioRef.current = null;
+      setPlayingId(null);
+      return;
+    }
+    if (previewAudioRef.current) {
+      previewAudioRef.current.pause();
+    }
+    const audio = new Audio(voice.sampleUrl);
+    previewAudioRef.current = audio;
+    setPlayingId(voice.id);
+    audio.onended = () => {
+      if (previewAudioRef.current === audio) {
+        previewAudioRef.current = null;
+        setPlayingId(null);
+      }
+    };
+    audio.onerror = () => {
+      setPlayingId(null);
+      toast.error("Could not play voice sample");
+    };
+    void audio.play().catch(() => setPlayingId(null));
+  };
+
+  const applyDefaultVoice = async (voiceId: string, voiceName: string) => {
+    try {
+      const res = await rpc.call("setDefaultVoice", { voiceId, voiceName });
+      toast.success(`Default voice set to ${res.defaultVoiceName}`);
+      refreshStatus();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Could not save voice");
+    }
+  };
+
+  const assignProjectVoice = async (
+    projectId: string,
+    voiceId: string,
+    voiceName: string,
+  ) => {
+    try {
+      await rpc.call("setProjectVoice", { projectId, voiceId, voiceName });
+      toast.success(
+        voiceId ? `Project voice set to ${voiceName}` : "Project voice reset to default",
+      );
+      refreshProjects();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Could not update project voice");
+    }
+  };
+
   return (
-    <div className="space-y-3 rounded-lg border border-border bg-card p-4 text-sm">
-      <div className="flex items-center justify-between gap-2">
-        <span className="font-medium">Fish Audio Realtime Status</span>
-        <span
-          className={cn(
-            "rounded-full px-2 py-0.5 font-mono text-xs",
-            status?.configured
-              ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
-              : "bg-amber-500/15 text-amber-600 dark:text-amber-400",
-          )}
-        >
-          {status === null
-            ? "Loading…"
-            : status.configured
-              ? "API key configured"
-              : "Missing fishApiKey"}
-        </span>
+    <div className="space-y-4">
+      {/* Status & Usage Card */}
+      <div className="space-y-3 rounded-lg border border-border bg-card p-4 text-sm">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <div className="font-medium">Live Voice Status</div>
+            <div className="text-xs text-muted-foreground">
+              {status
+                ? `${status.provider === "openrouter" ? "OpenRouter" : "Fish Audio Direct"} · Voice: ${status.defaultVoiceName}`
+                : "Loading…"}
+            </div>
+          </div>
+          <span
+            className={cn(
+              "rounded-full px-2 py-0.5 font-mono text-xs",
+              status?.configured
+                ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
+                : "bg-amber-500/15 text-amber-600 dark:text-amber-400",
+            )}
+          >
+            {status === null
+              ? "Loading…"
+              : status.configured
+                ? "Ready"
+                : "API key needed"}
+          </span>
+        </div>
+        {status ? (
+          <div className="grid grid-cols-3 gap-2 text-xs text-muted-foreground">
+            <div>
+              <div className="text-[11px] uppercase tracking-wide">Today</div>
+              <div className="font-mono text-foreground">
+                {formatDuration(status.todayUsedSeconds)} · $
+                {status.todayEstimatedCostUsd.toFixed(2)}
+              </div>
+            </div>
+            <div>
+              <div className="text-[11px] uppercase tracking-wide">Daily Cap</div>
+              <div className="font-mono text-foreground">
+                ${status.dailyBudgetUsd.toFixed(2)} / day
+              </div>
+            </div>
+            <div>
+              <div className="text-[11px] uppercase tracking-wide">Idle Pause</div>
+              <div className="font-mono text-foreground">
+                {status.idleTimeoutSec}s ($0/min)
+              </div>
+            </div>
+          </div>
+        ) : null}
       </div>
-      {status ? (
-        <div className="grid grid-cols-2 gap-2 text-xs text-muted-foreground sm:grid-cols-3">
+
+      {/* Fish Audio Voice Picker */}
+      <div className="space-y-3 rounded-lg border border-border bg-card p-4 text-sm">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <div className="text-[11px] uppercase tracking-wide">Today</div>
-            <div className="font-mono text-foreground">
-              {formatDuration(status.todayUsedSeconds)} · $
-              {status.todayEstimatedCostUsd.toFixed(2)}
+            <div className="font-medium">Fish Audio Voice Picker</div>
+            <div className="text-xs text-muted-foreground">
+              {voiceSource === "fish-api"
+                ? "Live Fish Audio voice catalog — preview and pick your default voice."
+                : "Curated presets (add fishApiKey above to search the full Fish Audio catalog & your cloned voices)."}
             </div>
           </div>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            className="h-7 text-xs"
+            onClick={() => void applyDefaultVoice("", "Reese (Default)")}
+          >
+            Reset to Default
+          </Button>
+        </div>
+
+        <form
+          className="flex flex-wrap items-center gap-2"
+          onSubmit={(e) => {
+            e.preventDefault();
+            void loadVoices(searchQuery, mineOnly);
+          }}
+        >
+          <Input
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder="Search Fish Audio voices…"
+            className="h-8 flex-1 text-xs"
+          />
+          {status?.hasFishCatalogKey ? (
+            <Button
+              type="button"
+              size="sm"
+              variant={mineOnly ? "default" : "outline"}
+              className="h-8 text-xs"
+              onClick={() => {
+                const next = !mineOnly;
+                setMineOnly(next);
+                void loadVoices(searchQuery, next);
+              }}
+            >
+              My Voices
+            </Button>
+          ) : null}
+          <Button type="submit" size="sm" className="h-8 text-xs" disabled={loadingVoices}>
+            {loadingVoices ? "Searching…" : "Search"}
+          </Button>
+        </form>
+
+        <div className="max-h-64 divide-y divide-border overflow-y-auto rounded-md border border-border">
+          {voices.length === 0 ? (
+            <div className="p-3 text-center text-xs text-muted-foreground">
+              {loadingVoices ? "Loading voices…" : "No voices found."}
+            </div>
+          ) : (
+            voices.map((v) => {
+              const isSelected = (status?.defaultVoiceId ?? "") === v.id;
+              return (
+                <div
+                  key={v.id || "default"}
+                  className="flex items-center gap-2.5 px-3 py-2 text-xs"
+                >
+                  {v.sampleUrl ? (
+                    <Button
+                      type="button"
+                      size="icon"
+                      variant="ghost"
+                      className="size-7 shrink-0"
+                      aria-label={`Preview ${v.title}`}
+                      onClick={() => togglePreview(v)}
+                    >
+                      <Icon
+                        name={playingId === v.id ? "Square" : "Volume2"}
+                        className="size-3.5"
+                      />
+                    </Button>
+                  ) : (
+                    <span className="size-7 shrink-0" />
+                  )}
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-1.5 font-medium">
+                      <span className="truncate">{v.title}</span>
+                      {isSelected ? (
+                        <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[10px] text-emerald-600 dark:text-emerald-400">
+                          Active
+                        </span>
+                      ) : null}
+                    </div>
+                    {v.description ? (
+                      <div className="truncate text-[11px] text-muted-foreground">
+                        {v.description}
+                      </div>
+                    ) : null}
+                  </div>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant={isSelected ? "secondary" : "outline"}
+                    className="h-7 shrink-0 px-2.5 text-xs"
+                    disabled={isSelected}
+                    onClick={() => void applyDefaultVoice(v.id, v.title)}
+                  >
+                    {isSelected ? "Selected" : "Use"}
+                  </Button>
+                </div>
+              );
+            })
+          )}
+        </div>
+
+        {/* Custom 32-hex ID input */}
+        <form
+          className="flex items-center gap-2"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (!customId.trim()) return;
+            void applyDefaultVoice(customId.trim(), customId.trim().slice(0, 8)).then(() =>
+              setCustomId(""),
+            );
+          }}
+        >
+          <Input
+            value={customId}
+            onChange={(e) => setCustomId(e.target.value)}
+            placeholder="Or paste any 32-char Fish Audio voice ID…"
+            className="h-8 flex-1 font-mono text-xs"
+          />
+          <Button type="submit" size="sm" variant="secondary" className="h-8 text-xs">
+            Apply ID
+          </Button>
+        </form>
+      </div>
+
+      {/* Per-Project Voice Overrides */}
+      {projects.length > 0 ? (
+        <div className="space-y-2.5 rounded-lg border border-border bg-card p-4 text-sm">
           <div>
-            <div className="text-[11px] uppercase tracking-wide">Daily Cap</div>
-            <div className="font-mono text-foreground">
-              ${status.dailyBudgetUsd.toFixed(2)} / day
+            <div className="font-medium">Per-Project Voice Overrides</div>
+            <div className="text-xs text-muted-foreground">
+              Assign your currently active default voice ({status?.defaultVoiceName ?? "Reese"}) to specific BB projects, or inherit default.
             </div>
           </div>
-          <div>
-            <div className="text-[11px] uppercase tracking-wide">
-              Idle Auto-Pause
-            </div>
-            <div className="font-mono text-foreground">
-              {status.idleTimeoutSec}s ($0/min)
-            </div>
+          <div className="divide-y divide-border rounded-md border border-border">
+            {projects.map((p) => (
+              <div
+                key={p.projectId}
+                className="flex items-center justify-between gap-2 px-3 py-2 text-xs"
+              >
+                <div className="min-w-0 flex-1">
+                  <div className="truncate font-medium">{p.projectName}</div>
+                  <div className="truncate text-[11px] text-muted-foreground">
+                    {p.voiceName}
+                  </div>
+                </div>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  {status?.defaultVoiceId ? (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      className="h-7 px-2 text-xs"
+                      onClick={() =>
+                        void assignProjectVoice(
+                          p.projectId,
+                          status.defaultVoiceId,
+                          status.defaultVoiceName,
+                        )
+                      }
+                    >
+                      Assign active
+                    </Button>
+                  ) : null}
+                  {p.voiceId ? (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      className="h-7 px-2 text-xs text-muted-foreground"
+                      onClick={() => void assignProjectVoice(p.projectId, "", "")}
+                    >
+                      Clear
+                    </Button>
+                  ) : null}
+                </div>
+              </div>
+            ))}
           </div>
         </div>
       ) : null}
-      <p className="text-xs text-muted-foreground">
-        Open any thread and click <strong>Live Voice</strong> in the header to
-        start a &lt;500ms full-duplex Fish Audio <code>realtime-1-mini</code>{" "}
-        session. On mobile Safari, access BB over HTTPS (BB Connect or Tailscale
-        HTTPS).
-      </p>
     </div>
   );
 }

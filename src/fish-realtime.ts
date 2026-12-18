@@ -98,6 +98,46 @@ export const FISH_VOICE_TOOLS: FishRealtimeToolDefinition[] = [
       required: [],
     },
   },
+  {
+    type: "function",
+    name: "list_threads",
+    description:
+      "List recent or currently running BB threads so you can tell the user what's active or find a thread to switch to.",
+    parameters: {
+      type: "object",
+      properties: {
+        filter: {
+          type: "string",
+          description: "Either 'all' (default) or 'running' to show only active threads.",
+        },
+        query: {
+          type: "string",
+          description: "Optional search keyword to filter threads by title.",
+        },
+      },
+      required: [],
+    },
+  },
+  {
+    type: "function",
+    name: "switch_thread",
+    description:
+      "Navigate the BB UI and rebind this live voice session to a different thread by title/keyword or thread ID. Use whenever the user says 'switch to...', 'open the ... thread', or 'go to...'.",
+    parameters: {
+      type: "object",
+      properties: {
+        query: {
+          type: "string",
+          description: "Thread title or keyword to match (e.g. 'Hive', 'press', 'auth bug').",
+        },
+        threadId: {
+          type: "string",
+          description: "Exact BB thread ID (thr_...) if known from list_threads.",
+        },
+      },
+      required: [],
+    },
+  },
 ];
 
 export function sanitizeFishVoiceId(voice?: string | null): string | undefined {
@@ -140,6 +180,7 @@ export function buildVoiceShellInstructions(
     "TWO-SPEED EXECUTION:",
     "- For quick status questions, recap, or clarifying discussion: answer directly in <1s using your live context below (or call get_live_context for fresh state).",
     "- For ANY real workspace action (reading/editing files, running tests/commands, searching, building, or steering active work): give a brief 3-5 word first-person ack ('On it, checking now') and call run_coding_task immediately. Never guess or fabricate file contents, diffs, or test outputs.",
+    "- If the user asks what threads are running or wants to switch/open another thread: call list_threads or switch_thread immediately (the UI will navigate right there and keep this voice call live).",
     "- If the user asks to stop or cancel active work: call abort_coding_task immediately.",
     "INTERRUPTION: If the user interrupts you while speaking, stop immediately and respond to their new point.",
     "COMPLETION UPDATES: When you receive an [INTERNAL RESULT] message, your background work just finished — speak the outcome naturally in first person in 1-2 crisp sentences, without mentioning any internal event.",

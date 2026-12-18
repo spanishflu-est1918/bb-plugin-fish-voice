@@ -53,13 +53,31 @@ const sessionUpdateSchema = z.object({
   }),
 });
 
+const voiceCatalogItemSchema = z.object({
+  id: z.string(),
+  title: z.string(),
+  description: z.string(),
+  sampleUrl: z.string().nullable(),
+  isMine: z.boolean(),
+});
+
+const threadSummarySchema = z.object({
+  id: z.string(),
+  title: z.string(),
+  status: z.string(),
+  projectId: z.string().nullable(),
+  projectName: z.string(),
+});
+
 export const rpcContract = defineRpcContract({
   status: {
     input: z.null(),
     output: z.object({
       provider: z.enum(["openrouter", "fish-audio"]),
       configured: z.boolean(),
+      hasFishCatalogKey: z.boolean(),
       defaultVoiceId: z.string(),
+      defaultVoiceName: z.string(),
       idleTimeoutSec: z.number(),
       mutePauseSec: z.number(),
       maxSessionSec: z.number(),
@@ -68,6 +86,83 @@ export const rpcContract = defineRpcContract({
       todayEstimatedCostUsd: z.number(),
       budgetExceeded: z.boolean(),
       attachedThreadIds: z.array(z.string()),
+    }),
+  },
+  searchVoices: {
+    input: z
+      .object({
+        query: z.string().max(120).optional(),
+        mineOnly: z.boolean().optional(),
+      })
+      .strict(),
+    output: z.object({
+      voices: z.array(voiceCatalogItemSchema),
+      source: z.enum(["fish-api", "presets"]),
+    }),
+  },
+  setDefaultVoice: {
+    input: z
+      .object({
+        voiceId: z.string().max(64),
+        voiceName: z.string().max(120).optional(),
+      })
+      .strict(),
+    output: z.object({
+      defaultVoiceId: z.string(),
+      defaultVoiceName: z.string(),
+    }),
+  },
+  listProjectVoices: {
+    input: z.null(),
+    output: z.object({
+      projects: z.array(
+        z.object({
+          projectId: z.string(),
+          projectName: z.string(),
+          voiceId: z.string(),
+          voiceName: z.string(),
+        }),
+      ),
+    }),
+  },
+  setProjectVoice: {
+    input: z
+      .object({
+        projectId: z.string().min(1),
+        voiceId: z.string().max(64),
+        voiceName: z.string().max(120).optional(),
+      })
+      .strict(),
+    output: z.object({
+      ok: z.boolean(),
+    }),
+  },
+  listThreads: {
+    input: z
+      .object({
+        filter: z.enum(["all", "running"]).optional(),
+        query: z.string().max(120).optional(),
+      })
+      .strict(),
+    output: z.object({
+      threads: z.array(threadSummarySchema),
+    }),
+  },
+  switchThread: {
+    input: z
+      .object({
+        fromThreadId: z.string().optional(),
+        threadId: z.string().optional(),
+        query: z.string().max(120).optional(),
+      })
+      .strict(),
+    output: z.object({
+      ok: z.boolean(),
+      threadId: z.string(),
+      threadTitle: z.string(),
+      threadStatus: z.string(),
+      voiceId: z.string().optional(),
+      sessionUpdate: sessionUpdateSchema,
     }),
   },
   createSession: {
@@ -158,6 +253,51 @@ interface DailyUsageRecord {
   seconds: number;
   sessions: number;
 }
+
+interface VoiceOverrideEntry {
+  voiceId: string;
+  voiceName: string;
+}
+
+const CURATED_FISH_PRESETS: Array<{
+  id: string;
+  title: string;
+  description: string;
+  sampleUrl: string | null;
+  isMine: boolean;
+}> = [
+  {
+    id: "",
+    title: "Reese (Fish Default)",
+    description: "Built-in default Realtime1-Mini conversational voice.",
+    sampleUrl: null,
+    isMine: false,
+  },
+  {
+    id: "711cf3ed00ab441a8f54a45058047b7a",
+    title: "Verity",
+    description: "Energetic, friendly male conversational voice.",
+    sampleUrl:
+      "https://platform.r2.fish.audio/task/2e3ba59461ca46a5bc5056e1a6af0ac8.mp3",
+    isMine: false,
+  },
+  {
+    id: "933563129e564b19a115bedd57b7406a",
+    title: "Sarah",
+    description: "Clear, engaged female conversational speaker.",
+    sampleUrl:
+      "https://platform.r2.fish.audio/task/4e204945670c460c86fdab57512cb308.mp3",
+    isMine: false,
+  },
+  {
+    id: "8ec9973300874562962bbcb300f82213",
+    title: "Guyzo",
+    description: "Deep, confident male narrator voice.",
+    sampleUrl:
+      "https://platform.r2.fish.audio/tasks/2026-08-30/f2a5d881409d41ae961a20893a78073f.mp3",
+    isMine: false,
+  },
+];
 
 function todayUsageKey(): string {
   const now = new Date();
@@ -362,6 +502,55 @@ export default async function plugin(bb: BbPluginApi) {
     bb.realtime.publish(VOICE_THREAD_CHANNEL, payload);
   });
 
+  async function readProjectVoices(): Promise<Record<string, VoiceOverrideEntry>> {
+    return (
+      (await bb.storage.kv.get<Record<string, VoiceOverrideEntry>>(
+        "project-voices",
+      )) ?? {}
+    );
+  }
+
+  async function readDefaultVoiceName(defaultVoiceId: string): Promise<string> {
+    if (!defaultVoiceId.trim()) return "Reese (Default)";
+    const stored = await bb.storage.kv.get<string>("default-voice-name");
+    return stored?.trim() || `${defaultVoiceId.slice(0, 8)}…`;
+  }
+
+  async function buildThreadContextForVoice(threadId: string) {
+    const thread = await bb.sdk.threads.get({ threadId });
+    let recentMessages: RealtimeMessageContext[] = [];
+    let runningTasks: string[] = [];
+    try {
+      const timeline = await bb.sdk.threads.timeline({ threadId });
+      recentMessages = extractRecentMessages(timeline);
+    } catch {
+      // Fallback to last output if timeline shape differs.
+    }
+    if (recentMessages.length === 0) {
+      try {
+        const out = await bb.sdk.threads.output({ threadId });
+        if (out.output?.trim()) {
+          recentMessages = [{ role: "assistant", text: out.output }];
+        }
+      } catch {
+        // Non-fatal.
+      }
+    }
+    try {
+      const bg = await bb.sdk.threads.experimental_backgroundTasks.list({
+        threadId,
+      });
+      runningTasks = bg.backgroundTasks
+        .filter((t) => t.taskStatus === "running" || t.taskStatus === "pending")
+        .map((t) => t.description)
+        .filter(Boolean)
+        .slice(0, 5);
+    } catch {
+      // Non-fatal.
+    }
+    return { thread, recentMessages, runningTasks };
+  }
+
   bb.rpc.register(rpcContract, {
     async status() {
       const cfg = await settings.get();
@@ -370,10 +559,13 @@ export default async function plugin(bb: BbPluginApi) {
       const todayEstimatedCostUsd = Number(
         estimateSessionCostUsd(usage.seconds).toFixed(4),
       );
+      const defaultVoiceId = cfg.defaultVoiceId.trim();
       return {
         provider: resolved.provider,
         configured: Boolean(resolved.apiKey),
-        defaultVoiceId: cfg.defaultVoiceId.trim(),
+        hasFishCatalogKey: Boolean(cfg.fishApiKey?.trim()),
+        defaultVoiceId,
+        defaultVoiceName: await readDefaultVoiceName(defaultVoiceId),
         idleTimeoutSec: cfg.idleTimeoutSec,
         mutePauseSec: cfg.mutePauseSec,
         maxSessionSec: cfg.maxSessionSec,
@@ -382,6 +574,267 @@ export default async function plugin(bb: BbPluginApi) {
         todayEstimatedCostUsd,
         budgetExceeded: todayEstimatedCostUsd >= cfg.dailyBudgetUsd,
         attachedThreadIds: Array.from(attachedThreads.keys()),
+      };
+    },
+
+    async searchVoices({ query, mineOnly }) {
+      const cfg = await settings.get();
+      const fishKey = cfg.fishApiKey?.trim();
+      if (!fishKey) {
+        const q = (query ?? "").trim().toLowerCase();
+        const filtered = q
+          ? CURATED_FISH_PRESETS.filter(
+              (v) =>
+                v.title.toLowerCase().includes(q) ||
+                v.description.toLowerCase().includes(q),
+            )
+          : CURATED_FISH_PRESETS;
+        return { voices: filtered, source: "presets" as const };
+      }
+
+      const params = new URLSearchParams({
+        page_size: "16",
+        sort_by: "task_count",
+      });
+      if (query?.trim()) {
+        params.set("title", query.trim());
+      } else {
+        params.set("language", "en");
+      }
+      if (mineOnly) {
+        params.set("self", "true");
+      }
+
+      try {
+        const res = await fetch(
+          `https://api.fish.audio/model?${params.toString()}`,
+          {
+            headers: { Authorization: `Bearer ${fishKey}` },
+          },
+        );
+        if (!res.ok) {
+          return { voices: CURATED_FISH_PRESETS, source: "presets" as const };
+        }
+        const payload = (await res.json()) as {
+          items?: Array<{
+            _id?: unknown;
+            id?: unknown;
+            title?: unknown;
+            description?: unknown;
+            samples?: Array<{ audio?: unknown }>;
+          }>;
+        };
+        const items = Array.isArray(payload.items) ? payload.items : [];
+        const mapped = items
+          .map((m) => {
+            const id =
+              typeof m._id === "string"
+                ? m._id
+                : typeof m.id === "string"
+                  ? m.id
+                  : "";
+            if (!sanitizeFishVoiceId(id)) return null;
+            const sample =
+              Array.isArray(m.samples) && typeof m.samples[0]?.audio === "string"
+                ? m.samples[0].audio
+                : null;
+            return {
+              id,
+              title: typeof m.title === "string" ? m.title : id.slice(0, 8),
+              description:
+                typeof m.description === "string"
+                  ? m.description.trim().slice(0, 110)
+                  : "",
+              sampleUrl: sample,
+              isMine: Boolean(mineOnly),
+            };
+          })
+          .filter((v): v is NonNullable<typeof v> => v !== null);
+        return { voices: mapped, source: "fish-api" as const };
+      } catch {
+        return { voices: CURATED_FISH_PRESETS, source: "presets" as const };
+      }
+    },
+
+    async setDefaultVoice({ voiceId, voiceName }) {
+      const trimmed = voiceId.trim();
+      const sanitized = trimmed ? sanitizeFishVoiceId(trimmed) : "";
+      if (trimmed && !sanitized) {
+        throw new experimental_PluginRpcRefusal({
+          code: "invalid",
+          message: "Fish Audio voice ID must be a 32-character hex string (or empty for default).",
+        });
+      }
+      const nextId = sanitized ?? "";
+      await settings.experimental_set({ defaultVoiceId: nextId });
+      const nextName = nextId
+        ? voiceName?.trim() || `${nextId.slice(0, 8)}…`
+        : "Reese (Default)";
+      await bb.storage.kv.set("default-voice-name", nextName);
+      return { defaultVoiceId: nextId, defaultVoiceName: nextName };
+    },
+
+    async listProjectVoices() {
+      const overrides = await readProjectVoices();
+      const projectsRes = await bb.sdk.projects.list({ includePersonal: true });
+      const rows = Array.isArray(projectsRes)
+        ? projectsRes
+        : ((projectsRes as { projects?: Array<{ id: string; name: string }> })
+            .projects ?? []);
+      return {
+        projects: rows.map((p) => {
+          const ov = overrides[p.id];
+          return {
+            projectId: p.id,
+            projectName: p.name || p.id,
+            voiceId: ov?.voiceId ?? "",
+            voiceName: ov?.voiceName ?? "Inherit default",
+          };
+        }),
+      };
+    },
+
+    async setProjectVoice({ projectId, voiceId, voiceName }) {
+      const overrides = await readProjectVoices();
+      const trimmed = voiceId.trim();
+      if (!trimmed) {
+        delete overrides[projectId];
+      } else {
+        const sanitized = sanitizeFishVoiceId(trimmed);
+        if (!sanitized) {
+          throw new experimental_PluginRpcRefusal({
+            code: "invalid",
+            message: "Fish Audio voice ID must be a 32-character hex string.",
+          });
+        }
+        overrides[projectId] = {
+          voiceId: sanitized,
+          voiceName: voiceName?.trim() || `${sanitized.slice(0, 8)}…`,
+        };
+      }
+      await bb.storage.kv.set("project-voices", overrides);
+      return { ok: true };
+    },
+
+    async listThreads({ filter, query }) {
+      const projectsRes = await bb.sdk.projects.list({ includePersonal: true });
+      const projectRows = Array.isArray(projectsRes)
+        ? projectsRes
+        : ((projectsRes as { projects?: Array<{ id: string; name: string }> })
+            .projects ?? []);
+      const projectMap = new Map(projectRows.map((p) => [p.id, p.name]));
+
+      const listRes = await bb.sdk.threads.list({ limit: 30, archived: false });
+      const rows = Array.isArray(listRes)
+        ? listRes
+        : ((
+            listRes as {
+              threads?: Array<{
+                id: string;
+                title?: string | null;
+                status: string;
+                projectId?: string | null;
+              }>;
+            }
+          ).threads ?? []);
+
+      const q = (query ?? "").trim().toLowerCase();
+      const filtered = rows
+        .filter((t) => {
+          if (filter === "running" && t.status !== "active" && t.status !== "starting") {
+            return false;
+          }
+          if (q) {
+            const title = (t.title ?? "").toLowerCase();
+            const proj = (t.projectId ? projectMap.get(t.projectId) ?? "" : "").toLowerCase();
+            return title.includes(q) || proj.includes(q) || t.id.toLowerCase().includes(q);
+          }
+          return true;
+        })
+        .slice(0, 15);
+
+      return {
+        threads: filtered.map((t) => ({
+          id: t.id,
+          title: t.title || "Untitled thread",
+          status: t.status,
+          projectId: t.projectId ?? null,
+          projectName: t.projectId ? projectMap.get(t.projectId) ?? "" : "",
+        })),
+      };
+    },
+
+    async switchThread({ fromThreadId, threadId, query }) {
+      const cfg = await settings.get();
+      const resolved = resolveProviderConfig(cfg);
+      let targetId = threadId?.trim() || "";
+
+      if (!targetId && query?.trim()) {
+        const listRes = await bb.sdk.threads.list({ limit: 50, archived: false });
+        const rows = Array.isArray(listRes)
+          ? listRes
+          : ((
+              listRes as {
+                threads?: Array<{
+                  id: string;
+                  title?: string | null;
+                  status: string;
+                }>;
+              }
+            ).threads ?? []);
+        const q = query.trim().toLowerCase();
+        const exact = rows.find((t) => (t.title ?? "").toLowerCase() === q);
+        const partial =
+          exact ??
+          rows.find((t) => (t.title ?? "").toLowerCase().includes(q)) ??
+          rows.find((t) => t.id.toLowerCase().includes(q));
+        if (partial) targetId = partial.id;
+      }
+
+      if (!targetId) {
+        throw new experimental_PluginRpcRefusal({
+          code: "not_found",
+          message: query
+            ? `No matching thread found for "${query}".`
+            : "Provide a threadId or query to switch threads.",
+        });
+      }
+
+      if (fromThreadId && fromThreadId !== targetId) {
+        attachedThreads.delete(fromThreadId);
+      }
+      attachedThreads.set(targetId, Date.now());
+
+      const { thread, recentMessages, runningTasks } =
+        await buildThreadContextForVoice(targetId);
+
+      const projectOverrides = await readProjectVoices();
+      const projectVoice = thread.projectId
+        ? projectOverrides[thread.projectId]?.voiceId
+        : undefined;
+      const resolvedVoice =
+        sanitizeFishVoiceId(projectVoice) ??
+        sanitizeFishVoiceId(cfg.defaultVoiceId);
+
+      const instructions = buildVoiceShellInstructions({
+        threadTitle: thread.title,
+        threadStatus: thread.status,
+        providerId: thread.providerId,
+        runningTasks,
+        recentMessages,
+      });
+
+      return {
+        ok: true,
+        threadId: targetId,
+        threadTitle: thread.title || "Untitled thread",
+        threadStatus: thread.status,
+        ...(resolvedVoice ? { voiceId: resolvedVoice } : {}),
+        sessionUpdate: buildSessionUpdateEvent({
+          instructions,
+          voice: resolvedVoice,
+          model: resolved.model,
+        }),
       };
     },
 
@@ -403,37 +856,8 @@ export default async function plugin(bb: BbPluginApi) {
         estimateSessionCostUsd(usage.seconds).toFixed(4),
       );
 
-      const thread = await bb.sdk.threads.get({ threadId });
-      let recentMessages: RealtimeMessageContext[] = [];
-      let runningTasks: string[] = [];
-      try {
-        const timeline = await bb.sdk.threads.timeline({ threadId });
-        recentMessages = extractRecentMessages(timeline);
-      } catch {
-        // Fallback to last output if timeline shape differs.
-      }
-      if (recentMessages.length === 0) {
-        try {
-          const out = await bb.sdk.threads.output({ threadId });
-          if (out.output?.trim()) {
-            recentMessages = [{ role: "assistant", text: out.output }];
-          }
-        } catch {
-          // Non-fatal: start without recent context.
-        }
-      }
-      try {
-        const bg = await bb.sdk.threads.experimental_backgroundTasks.list({
-          threadId,
-        });
-        runningTasks = bg.backgroundTasks
-          .filter((t) => t.taskStatus === "running" || t.taskStatus === "pending")
-          .map((t) => t.description)
-          .filter(Boolean)
-          .slice(0, 5);
-      } catch {
-        // Non-fatal if background tasks API unavailable.
-      }
+      const { thread, recentMessages, runningTasks } =
+        await buildThreadContextForVoice(threadId);
 
       const instructions = buildVoiceShellInstructions({
         threadTitle: thread.title,
@@ -443,8 +867,13 @@ export default async function plugin(bb: BbPluginApi) {
         recentMessages,
       });
 
+      const projectOverrides = await readProjectVoices();
+      const projectVoice = thread.projectId
+        ? projectOverrides[thread.projectId]?.voiceId
+        : undefined;
       const resolvedVoice =
         sanitizeFishVoiceId(voiceId) ??
+        sanitizeFishVoiceId(projectVoice) ??
         sanitizeFishVoiceId(cfg.defaultVoiceId);
 
       let transport: "direct" | "relay" = "relay";
