@@ -21,6 +21,8 @@ import {
   type RealtimeMessageContext,
   type VoiceProvider,
   type VoiceThreadEventPayload,
+  type WorkspaceProjectEntry,
+  type WorkspaceThreadEntry,
 } from "./src/fish-realtime.js";
 
 const sessionUpdateSchema = z.object({
@@ -126,9 +128,23 @@ export const rpcContract = defineRpcContract({
       ok: z.boolean(),
     }),
   },
+  listProjects: {
+    input: z.null(),
+    output: z.object({
+      projects: z.array(
+        z.object({
+          id: z.string(),
+          name: z.string(),
+          runningCount: z.number(),
+          recentThreads: z.array(threadSummarySchema),
+        }),
+      ),
+    }),
+  },
   listThreads: {
     input: z
       .object({
+        project: z.string().max(120).optional(),
         filter: z.enum(["all", "running"]).optional(),
         query: z.string().max(120).optional(),
       })
@@ -143,6 +159,7 @@ export const rpcContract = defineRpcContract({
         fromThreadId: z.string().optional(),
         threadId: z.string().optional(),
         query: z.string().max(120).optional(),
+        project: z.string().max(120).optional(),
       })
       .strict(),
     output: z.object({
@@ -219,12 +236,14 @@ export const rpcContract = defineRpcContract({
   getThreadStatus: {
     input: z
       .object({
-        threadId: z.string().min(1),
+        threadId: z.string().optional(),
+        query: z.string().max(120).optional(),
       })
       .strict(),
     output: z.object({
       threadId: z.string(),
       title: z.string(),
+      projectName: z.string(),
       status: z.string(),
       runningTasks: z.array(z.string()),
       lastAssistantText: z.string(),
@@ -570,73 +589,124 @@ export default async function plugin(bb: BbPluginApi) {
     return stored?.trim() || `${defaultVoiceId.slice(0, 8)}…`;
   }
 
-  let cachedThreadMap: {
+  let cachedWorkspace: {
     atMs: number;
-    rows: Array<{
-      id: string;
-      title: string;
-      status: string;
-      projectId: string | null;
-      projectName: string;
-    }>;
+    projects: WorkspaceProjectEntry[];
+    allThreads: WorkspaceThreadEntry[];
   } | null = null;
 
-  async function getLiveThreadMap(limit = 20, forceRefresh = false): Promise<
-    Array<{
-      id: string;
-      title: string;
-      status: string;
-      projectId: string | null;
-      projectName: string;
-    }>
-  > {
-    if (
-      !forceRefresh &&
-      cachedThreadMap &&
-      Date.now() - cachedThreadMap.atMs < 10_000 &&
-      cachedThreadMap.rows.length >= limit
-    ) {
-      return cachedThreadMap.rows.slice(0, limit);
+  async function getWorkspaceMap(forceRefresh = false): Promise<{
+    projects: WorkspaceProjectEntry[];
+    allThreads: WorkspaceThreadEntry[];
+  }> {
+    if (!forceRefresh && cachedWorkspace && Date.now() - cachedWorkspace.atMs < 10_000) {
+      return {
+        projects: cachedWorkspace.projects,
+        allThreads: cachedWorkspace.allThreads,
+      };
     }
-    const [projectsRes, listRes] = await Promise.all([
-      bb.sdk.projects.list({ includePersonal: true }),
-      bb.sdk.threads.list({ limit: Math.max(limit, 30), archived: false }),
-    ]);
+
+    const projectsRes = await bb.sdk.projects.list({ includePersonal: true });
     const projectRows = Array.isArray(projectsRes)
       ? projectsRes
       : ((projectsRes as { projects?: Array<{ id: string; name: string }> })
           .projects ?? []);
-    const projectMap = new Map(projectRows.map((p) => [p.id, p.name]));
 
-    const rows = Array.isArray(listRes)
-      ? listRes
-      : ((
-          listRes as {
-            threads?: Array<{
-              id: string;
-              title?: string | null;
-              status: string;
-              projectId?: string | null;
-            }>;
-          }
-        ).threads ?? []);
+    const perProjectResults = await Promise.all(
+      projectRows.map(async (p) => {
+        try {
+          const res = await bb.sdk.threads.list({
+            projectId: p.id,
+            limit: 6,
+            archived: false,
+          });
+          const rows = Array.isArray(res)
+            ? res
+            : ((
+                res as {
+                  threads?: Array<{
+                    id: string;
+                    title?: string | null;
+                    status: string;
+                    projectId?: string | null;
+                  }>;
+                }
+              ).threads ?? []);
+          const threads: WorkspaceThreadEntry[] = rows.map((t) => ({
+            id: t.id,
+            title: t.title || "Untitled thread",
+            status: t.status,
+            projectId: p.id,
+            projectName: p.name || p.id,
+          }));
+          return { id: p.id, name: p.name || p.id, threads };
+        } catch {
+          return { id: p.id, name: p.name || p.id, threads: [] };
+        }
+      }),
+    );
 
-    const mapped = rows.map((t) => ({
-      id: t.id,
-      title: t.title || "Untitled thread",
-      status: t.status,
-      projectId: t.projectId ?? null,
-      projectName: t.projectId ? projectMap.get(t.projectId) ?? "" : "",
-    }));
-    cachedThreadMap = { atMs: Date.now(), rows: mapped };
-    return mapped.slice(0, limit);
+    const allThreads: WorkspaceThreadEntry[] = [];
+    const seen = new Set<string>();
+    for (const p of perProjectResults) {
+      for (const t of p.threads) {
+        if (!seen.has(t.id)) {
+          seen.add(t.id);
+          allThreads.push(t);
+        }
+      }
+    }
+
+    cachedWorkspace = {
+      atMs: Date.now(),
+      projects: perProjectResults,
+      allThreads,
+    };
+    return { projects: perProjectResults, allThreads };
+  }
+
+  function findBestThreadMatch(
+    allThreads: WorkspaceThreadEntry[],
+    query?: string,
+    project?: string,
+  ): WorkspaceThreadEntry | null {
+    const pq = (project ?? "").trim().toLowerCase();
+    const q = (query ?? "").trim().toLowerCase();
+    let pool = allThreads;
+    if (pq) {
+      const byProj = allThreads.filter(
+        (t) =>
+          t.projectName.toLowerCase().includes(pq) ||
+          (t.projectId ?? "").toLowerCase() === pq,
+      );
+      if (byProj.length > 0) pool = byProj;
+    }
+    if (!q) return pool[0] ?? null;
+    const exact = pool.find((t) => t.title.toLowerCase() === q);
+    if (exact) return exact;
+    const substr = pool.find((t) =>
+      `${t.title} ${t.projectName} ${t.id}`.toLowerCase().includes(q),
+    );
+    if (substr) return substr;
+    const tokens = q.split(/\s+/).filter((tok) => tok.length >= 2);
+    let best: WorkspaceThreadEntry | null = null;
+    let bestScore = 0;
+    for (const t of pool) {
+      const hay = `${t.title} ${t.projectName} ${t.id}`.toLowerCase();
+      const score = tokens.reduce((acc, tok) => acc + (hay.includes(tok) ? 1 : 0), 0);
+      if (score > bestScore) {
+        bestScore = score;
+        best = t;
+      }
+    }
+    return best;
   }
 
   async function buildThreadContextForVoice(threadId: string) {
     const t0 = Date.now();
-    const [thread, availableThreads, timeline, bg] = await Promise.all([
+    const [thread, workspace, timeline, bg] = await Promise.all([
       bb.sdk.threads.get({ threadId }),
-      getLiveThreadMap(20).catch(() => []),
+      getWorkspaceMap().catch(() => ({ projects: [], allThreads: [] })),
       bb.sdk.threads.timeline({ threadId }).catch(() => null),
       bb.sdk.threads.experimental_backgroundTasks
         .list({ threadId })
@@ -663,10 +733,22 @@ export default async function plugin(bb: BbPluginApi) {
           .slice(0, 5)
       : [];
 
+    const projectName =
+      workspace.projects.find((p) => p.id === thread.projectId)?.name ??
+      thread.projectId ??
+      "Personal";
+
     bb.log.info(
-      `[ctx] thread=${threadId} built in ${Date.now() - t0}ms (recent=${recentMessages.length}, map=${availableThreads.length}, bg=${runningTasks.length})`,
+      `[ctx] thread=${threadId} proj=${projectName} built in ${Date.now() - t0}ms (recent=${recentMessages.length}, projects=${workspace.projects.length}, threads=${workspace.allThreads.length})`,
     );
-    return { thread, recentMessages, runningTasks, availableThreads };
+    return {
+      thread,
+      projectName,
+      recentMessages,
+      runningTasks,
+      availableProjects: workspace.projects,
+      availableThreads: workspace.allThreads,
+    };
   }
 
   bb.rpc.register(rpcContract, {
@@ -840,10 +922,61 @@ export default async function plugin(bb: BbPluginApi) {
       return { ok: true };
     },
 
-    async listThreads({ filter, query }) {
-      const rows = await getLiveThreadMap(30);
+    async listProjects() {
+      const { projects } = await getWorkspaceMap(true);
+      return {
+        projects: projects.map((p) => ({
+          id: p.id,
+          name: p.name,
+          runningCount: p.threads.filter(
+            (t) => t.status === "active" || t.status === "starting",
+          ).length,
+          recentThreads: p.threads,
+        })),
+      };
+    },
+
+    async listThreads({ project, filter, query }) {
+      const { projects, allThreads } = await getWorkspaceMap(true);
+      const pq = (project ?? "").trim().toLowerCase();
+      let pool = allThreads;
+
+      if (pq) {
+        const matchedProj = projects.find(
+          (p) =>
+            p.name.toLowerCase() === pq ||
+            p.name.toLowerCase().includes(pq) ||
+            p.id.toLowerCase() === pq,
+        );
+        if (matchedProj) {
+          const res = await bb.sdk.threads.list({
+            projectId: matchedProj.id,
+            limit: 20,
+            archived: false,
+          });
+          const rows = Array.isArray(res)
+            ? res
+            : ((
+                res as {
+                  threads?: Array<{
+                    id: string;
+                    title?: string | null;
+                    status: string;
+                  }>;
+                }
+              ).threads ?? []);
+          pool = rows.map((t) => ({
+            id: t.id,
+            title: t.title || "Untitled thread",
+            status: t.status,
+            projectId: matchedProj.id,
+            projectName: matchedProj.name,
+          }));
+        }
+      }
+
       const q = (query ?? "").trim().toLowerCase();
-      const filtered = rows
+      const filtered = pool
         .filter((t) => {
           if (filter === "running" && t.status !== "active" && t.status !== "starting") {
             return false;
@@ -862,47 +995,24 @@ export default async function plugin(bb: BbPluginApi) {
       return { threads: filtered };
     },
 
-    async switchThread({ fromThreadId, threadId, query }) {
+    async switchThread({ fromThreadId, threadId, query, project }) {
       const t0 = Date.now();
       const cfg = await settings.get();
       const resolved = resolveProviderConfig(cfg);
       let targetId = threadId?.trim() || "";
 
-      if (!targetId && query?.trim()) {
-        const rows = await getLiveThreadMap(50);
-        const q = query.trim().toLowerCase();
-        const tokens = q.split(/\s+/).filter((tok) => tok.length >= 2);
-        const exact = rows.find((t) => t.title.toLowerCase() === q);
-        if (exact) {
-          targetId = exact.id;
-        } else {
-          let bestScore = 0;
-          let bestId = "";
-          for (const t of rows) {
-            const hay = `${t.title} ${t.projectName} ${t.id}`.toLowerCase();
-            if (hay.includes(q)) {
-              targetId = t.id;
-              break;
-            }
-            const score = tokens.reduce(
-              (acc, tok) => acc + (hay.includes(tok) ? 1 : 0),
-              0,
-            );
-            if (score > bestScore) {
-              bestScore = score;
-              bestId = t.id;
-            }
-          }
-          if (!targetId && bestId) targetId = bestId;
-        }
+      if (!targetId && (query?.trim() || project?.trim())) {
+        const { allThreads } = await getWorkspaceMap(true);
+        const match = findBestThreadMatch(allThreads, query, project);
+        if (match) targetId = match.id;
       }
 
       if (!targetId) {
         throw new experimental_PluginRpcRefusal({
           code: "not_found",
-          message: query
-            ? `No matching thread found for "${query}".`
-            : "Provide a threadId or query to switch threads.",
+          message: query || project
+            ? `No matching thread found for "${query || project}".`
+            : "Provide a threadId, query, or project to switch threads.",
         });
       }
 
@@ -911,8 +1021,14 @@ export default async function plugin(bb: BbPluginApi) {
       }
       attachedThreads.set(targetId, Date.now());
 
-      const { thread, recentMessages, runningTasks, availableThreads } =
-        await buildThreadContextForVoice(targetId);
+      const {
+        thread,
+        projectName,
+        recentMessages,
+        runningTasks,
+        availableProjects,
+        availableThreads,
+      } = await buildThreadContextForVoice(targetId);
 
       const projectOverrides = await readProjectVoices();
       const projectVoice = thread.projectId
@@ -926,14 +1042,16 @@ export default async function plugin(bb: BbPluginApi) {
         threadId: targetId,
         threadTitle: thread.title,
         threadStatus: thread.status,
+        projectName,
         providerId: thread.providerId,
         runningTasks,
         recentMessages,
+        availableProjects,
         availableThreads,
       });
 
       bb.log.info(
-        `[rpc:switchThread] ${fromThreadId ?? "none"} -> ${targetId} (${thread.title || "Untitled"}) query=${JSON.stringify(query ?? "")} in ${Date.now() - t0}ms`,
+        `[rpc:switchThread] ${fromThreadId ?? "none"} -> ${targetId} (${projectName} / ${thread.title || "Untitled"}) query=${JSON.stringify(query ?? "")} in ${Date.now() - t0}ms`,
       );
 
       return {
@@ -968,16 +1086,24 @@ export default async function plugin(bb: BbPluginApi) {
         estimateSessionCostUsd(usage.seconds).toFixed(4),
       );
 
-      const { thread, recentMessages, runningTasks, availableThreads } =
-        await buildThreadContextForVoice(threadId);
+      const {
+        thread,
+        projectName,
+        recentMessages,
+        runningTasks,
+        availableProjects,
+        availableThreads,
+      } = await buildThreadContextForVoice(threadId);
 
       const instructions = buildVoiceShellInstructions({
         threadId,
         threadTitle: thread.title,
         threadStatus: thread.status,
+        projectName,
         providerId: thread.providerId,
         runningTasks,
         recentMessages,
+        availableProjects,
         availableThreads,
       });
 
@@ -1082,44 +1208,38 @@ export default async function plugin(bb: BbPluginApi) {
       return { ok: true };
     },
 
-    async getThreadStatus({ threadId }) {
-      const thread = await bb.sdk.threads.get({ threadId });
+    async getThreadStatus({ threadId, query }) {
+      let targetId = threadId?.trim() || "";
+      if (!targetId && query?.trim()) {
+        const { allThreads } = await getWorkspaceMap(true);
+        const match = findBestThreadMatch(allThreads, query);
+        if (match) targetId = match.id;
+      }
+      if (!targetId) {
+        throw new experimental_PluginRpcRefusal({
+          code: "not_found",
+          message: query ? `No matching thread for "${query}".` : "Missing threadId.",
+        });
+      }
+      const { thread, projectName, recentMessages, runningTasks } =
+        await buildThreadContextForVoice(targetId);
       let lastText = "";
-      let recentTurns: RealtimeMessageContext[] = [];
-      let runningTasks: string[] = [];
       try {
-        const out = await bb.sdk.threads.output({ threadId });
+        const out = await bb.sdk.threads.output({ threadId: targetId });
         lastText = truncateForSpeech(out.output, 900);
       } catch {
         lastText = "";
       }
-      try {
-        const timeline = await bb.sdk.threads.timeline({ threadId });
-        recentTurns = extractRecentMessages(timeline)
-          .slice(-4)
-          .map((m) => ({ role: m.role, text: truncateForSpeech(m.text, 280) }));
-      } catch {
-        recentTurns = [];
-      }
-      try {
-        const bg = await bb.sdk.threads.experimental_backgroundTasks.list({
-          threadId,
-        });
-        runningTasks = bg.backgroundTasks
-          .filter((t) => t.taskStatus === "running" || t.taskStatus === "pending")
-          .map((t) => t.description)
-          .filter(Boolean)
-          .slice(0, 5);
-      } catch {
-        runningTasks = [];
-      }
       return {
-        threadId,
+        threadId: targetId,
         title: thread.title || "Untitled thread",
+        projectName,
         status: thread.status,
         runningTasks,
         lastAssistantText: lastText,
-        recentTurns,
+        recentTurns: recentMessages
+          .slice(-4)
+          .map((m) => ({ role: m.role, text: truncateForSpeech(m.text, 280) })),
       };
     },
   });

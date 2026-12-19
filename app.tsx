@@ -441,32 +441,61 @@ function VoiceOverlayBar() {
                 typeof args.instruction === "string"
                   ? args.instruction.trim()
                   : "";
+              const targetId =
+                typeof args.threadId === "string" && args.threadId.trim()
+                  ? args.threadId.trim()
+                  : currentThreadId;
               if (!instruction) {
                 output = { ok: false, error: "Empty instruction" };
               } else {
-                setAgentWorking(true);
+                if (targetId === currentThreadId) setAgentWorking(true);
                 setActivityNote(`Working: "${instruction.slice(0, 48)}"`);
                 const res = await rpc.call("dispatchToThread", {
-                  threadId: currentThreadId,
+                  threadId: targetId,
                   message: instruction,
                 });
                 output = {
                   ok: true,
+                  threadId: targetId,
                   status: res.status,
-                  note: "Started asynchronously in your workspace. Stay quiet or keep chatting; you will receive an [INTERNAL RESULT] when finished.",
+                  note: "Started asynchronously. You will receive an [INTERNAL RESULT] when finished.",
                 };
               }
             } else if (name === "abort_coding_task") {
+              const targetId =
+                typeof args.threadId === "string" && args.threadId.trim()
+                  ? args.threadId.trim()
+                  : currentThreadId;
               setActivityNote("Stopping current task…");
-              await rpc.call("stopThread", { threadId: currentThreadId });
-              setAgentWorking(false);
-              output = { ok: true, note: "Stopped the active work." };
-            } else if (name === "get_live_context") {
+              await rpc.call("stopThread", { threadId: targetId });
+              if (targetId === currentThreadId) setAgentWorking(false);
+              output = { ok: true, threadId: targetId, note: "Stopped active work." };
+            } else if (name === "list_projects") {
+              const res = await rpc.call("listProjects");
+              output = { ok: true, projects: res.projects };
+            } else if (name === "read_thread" || name === "get_live_context") {
+              const targetId =
+                typeof args.threadId === "string" && args.threadId.trim()
+                  ? args.threadId.trim()
+                  : undefined;
+              const query =
+                typeof args.query === "string" && args.query.trim()
+                  ? args.query.trim()
+                  : undefined;
               const st = await rpc.call("getThreadStatus", {
-                threadId: currentThreadId,
+                ...(targetId
+                  ? { threadId: targetId }
+                  : !query
+                    ? { threadId: currentThreadId }
+                    : {}),
+                ...(query ? { query } : {}),
               });
-              setAgentWorking(st.status === "active");
+              if (st.threadId === currentThreadId) {
+                setAgentWorking(st.status === "active");
+              }
               output = {
+                threadId: st.threadId,
+                projectName: st.projectName,
                 status: st.status,
                 title: st.title,
                 runningTasks: st.runningTasks,
@@ -476,12 +505,17 @@ function VoiceOverlayBar() {
             } else if (name === "list_threads") {
               const filter =
                 args.filter === "running" ? "running" : "all";
+              const project =
+                typeof args.project === "string" && args.project.trim()
+                  ? args.project.trim()
+                  : undefined;
               const query =
                 typeof args.query === "string" && args.query.trim()
                   ? args.query.trim()
                   : undefined;
               const res = await rpc.call("listThreads", {
                 filter,
+                ...(project ? { project } : {}),
                 ...(query ? { query } : {}),
               });
               output = {
@@ -498,7 +532,10 @@ function VoiceOverlayBar() {
                 typeof args.query === "string" && args.query.trim()
                   ? args.query.trim()
                   : undefined;
-              // Optimistic 0ms UI navigation when the exact threadId is already known from the thread map.
+              const project =
+                typeof args.project === "string" && args.project.trim()
+                  ? args.project.trim()
+                  : undefined;
               if (nextThreadId && nextThreadId.startsWith("thr_")) {
                 activeThreadIdRef.current = nextThreadId;
                 navigate.toThread(nextThreadId);
@@ -507,6 +544,7 @@ function VoiceOverlayBar() {
                 ...(currentThreadId ? { fromThreadId: currentThreadId } : {}),
                 ...(nextThreadId ? { threadId: nextThreadId } : {}),
                 ...(query ? { query } : {}),
+                ...(project ? { project } : {}),
               });
               activeThreadIdRef.current = res.threadId;
               controller.rebind(res.threadId, res.threadTitle);

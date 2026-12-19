@@ -28,24 +28,43 @@ describe("fish-realtime helpers", () => {
     expect(sanitizeFishVoiceId(null)).toBeUndefined();
   });
 
-  it("builds unified first-person instructions with recent thread context", () => {
+  it("builds unified first-person instructions with project-grouped workspace map", () => {
     const prompt = buildVoiceShellInstructions({
+      threadId: "thr_1",
       threadTitle: "Fix flaky auth test",
+      projectName: "hive",
       threadStatus: "idle",
       providerId: "claude-code",
       runningTasks: ["vitest run"],
+      availableProjects: [
+        {
+          id: "proj_hive",
+          name: "hive",
+          threads: [
+            { id: "thr_1", title: "Fix flaky auth test", status: "idle", projectId: "proj_hive", projectName: "hive" },
+          ],
+        },
+        {
+          id: "proj_bbb",
+          name: "BBB",
+          threads: [
+            { id: "thr_2", title: "BBB Ops", status: "active", projectId: "proj_bbb", projectName: "BBB" },
+          ],
+        },
+      ],
       recentMessages: [
         { role: "user", text: "Can you check why login.test.ts failed?" },
         { role: "assistant", text: "Looking into the session cookie helper." },
       ],
     });
-    expect(prompt).toContain("Fix flaky auth test");
+    expect(prompt).toContain('Project "hive"');
+    expect(prompt).toContain('Project "BBB"');
+    expect(prompt).toContain("thr_1 [idle] [CURRENT]");
     expect(prompt).toContain("run_coding_task");
-    expect(prompt).toContain("get_live_context");
+    expect(prompt).toContain("read_thread");
+    expect(prompt).toContain("list_projects");
     expect(prompt).toContain("[INTERNAL RESULT]");
     expect(prompt).toContain("vitest run");
-    expect(prompt).toContain("- User: Can you check why login.test.ts failed?");
-    expect(prompt).toContain("- You: Looking into the session cookie helper.");
   });
 
   it("builds OpenAI Realtime GA session.update event with BB bridge tools", () => {

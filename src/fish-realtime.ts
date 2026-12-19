@@ -36,17 +36,26 @@ export interface WorkspaceThreadEntry {
   id: string;
   title: string;
   status: string;
+  projectId: string | null;
   projectName: string;
+}
+
+export interface WorkspaceProjectEntry {
+  id: string;
+  name: string;
+  threads: WorkspaceThreadEntry[];
 }
 
 export interface VoiceShellInstructionsInput {
   threadId?: string | null;
   threadTitle?: string | null;
   threadStatus?: string | null;
+  projectName?: string | null;
   providerId?: string | null;
   model?: string | null;
   runningTasks?: string[];
   recentMessages?: RealtimeMessageContext[];
+  availableProjects?: WorkspaceProjectEntry[];
   availableThreads?: WorkspaceThreadEntry[];
 }
 
@@ -85,41 +94,13 @@ const MAX_RECENT_MESSAGES = 6;
 const MAX_MESSAGE_CHARS = 260;
 const FISH_VOICE_ID_RE = /^[a-f0-9]{32}$/i;
 
-// Two-speed toolset: fast read-only context lookup vs async coding execution.
+// BB-native workspace tools: full project/thread awareness + two-speed coding execution.
 export const FISH_VOICE_TOOLS: FishRealtimeToolDefinition[] = [
   {
     type: "function",
-    name: "get_live_context",
+    name: "list_projects",
     description:
-      "Fast read-only snapshot of your current status, running background tasks, and latest output in this workspace. Call this before answering status questions if you need fresh state.",
-    parameters: {
-      type: "object",
-      properties: {},
-      required: [],
-    },
-  },
-  {
-    type: "function",
-    name: "run_coding_task",
-    description:
-      "Execute real coding, file inspection, edits, shell commands, web research, or steer your currently running work in the workspace. Always use this for any action that reads/writes files, runs commands, or needs deep reasoning.",
-    parameters: {
-      type: "object",
-      properties: {
-        instruction: {
-          type: "string",
-          description:
-            "Exact, unambiguous instruction or steering update from the user to execute.",
-        },
-      },
-      required: ["instruction"],
-    },
-  },
-  {
-    type: "function",
-    name: "abort_coding_task",
-    description:
-      "Stop your currently running coding/tool execution immediately when the user asks to cancel or halt.",
+      "List all BB projects with their names, IDs, and active/recent thread counts.",
     parameters: {
       type: "object",
       properties: {},
@@ -130,10 +111,14 @@ export const FISH_VOICE_TOOLS: FishRealtimeToolDefinition[] = [
     type: "function",
     name: "list_threads",
     description:
-      "List recent or currently running BB threads so you can tell the user what's active or find a thread to switch to.",
+      "List BB threads, optionally filtered by project name/ID, status ('running' or 'all'), or search query.",
     parameters: {
       type: "object",
       properties: {
+        project: {
+          type: "string",
+          description: "Optional project name or ID (e.g. 'hive', 'BBB', 'cybertantra').",
+        },
         filter: {
           type: "string",
           description: "Either 'all' (default) or 'running' to show only active threads.",
@@ -148,19 +133,79 @@ export const FISH_VOICE_TOOLS: FishRealtimeToolDefinition[] = [
   },
   {
     type: "function",
-    name: "switch_thread",
+    name: "read_thread",
     description:
-      "Navigate the BB UI and rebind this live voice session to a different thread by title/keyword or thread ID. Use whenever the user says 'switch to...', 'open the ... thread', or 'go to...'.",
+      "Read live status, running tasks, and latest replies from the current thread OR any other BB thread without switching away.",
     parameters: {
       type: "object",
       properties: {
+        threadId: {
+          type: "string",
+          description: "Optional exact BB thread ID (thr_...). Omit to inspect the current thread.",
+        },
         query: {
           type: "string",
-          description: "Thread title or keyword to match (e.g. 'Hive', 'press', 'auth bug').",
+          description: "Optional thread title or project keyword to look up if threadId is unknown.",
+        },
+      },
+      required: [],
+    },
+  },
+  {
+    type: "function",
+    name: "switch_thread",
+    description:
+      "Navigate the BB UI and rebind this live voice session to another thread by exact threadId, title query, or project name.",
+    parameters: {
+      type: "object",
+      properties: {
+        threadId: {
+          type: "string",
+          description: "Exact BB thread ID (thr_...) from the workspace map.",
+        },
+        query: {
+          type: "string",
+          description: "Thread title or keyword to match.",
+        },
+        project: {
+          type: "string",
+          description: "Optional project name to narrow or open its latest thread.",
+        },
+      },
+      required: [],
+    },
+  },
+  {
+    type: "function",
+    name: "run_coding_task",
+    description:
+      "Execute real coding, file inspection, edits, shell commands, or steer running work in the current thread (or a specified threadId).",
+    parameters: {
+      type: "object",
+      properties: {
+        instruction: {
+          type: "string",
+          description: "Exact, unambiguous instruction or steering update from the user.",
         },
         threadId: {
           type: "string",
-          description: "Exact BB thread ID (thr_...) if known from list_threads.",
+          description: "Optional target thread ID; defaults to the currently focused thread.",
+        },
+      },
+      required: ["instruction"],
+    },
+  },
+  {
+    type: "function",
+    name: "abort_coding_task",
+    description:
+      "Stop the currently running coding/tool execution in the current thread (or specified threadId).",
+    parameters: {
+      type: "object",
+      properties: {
+        threadId: {
+          type: "string",
+          description: "Optional target thread ID; defaults to the currently focused thread.",
         },
       },
       required: [],
@@ -197,39 +242,47 @@ export function truncateForSpeech(
 export function buildVoiceShellInstructions(
   input: VoiceShellInstructionsInput,
 ): string {
-  const title = input.threadTitle?.trim() || "Current workspace session";
+  const title = input.threadTitle?.trim() || "Untitled thread";
+  const proj = input.projectName?.trim() || "Personal";
   const status = input.threadStatus?.trim() || "idle";
   const modelLabel = input.model?.trim() || input.providerId?.trim() || "coding assistant";
 
   const lines: string[] = [
-    `You ARE the user's coding assistant (${modelLabel}) speaking live in first person during "${title}".`,
-    "UNIFIED IDENTITY RULE: Speak as ONE assistant in first person ('I checked…', 'I'm running the tests now…'). NEVER refer to a separate 'thread', 'backend agent', or say 'sending that to the thread'. Present all results as your own work.",
-    "STYLE: Crisp, natural, conversational speech. 1 to 3 sentences max unless asked for detail. Zero markdown, zero bullet lists, zero code fences.",
-    "TWO-SPEED EXECUTION:",
-    "- For quick status questions, recap, or clarifying discussion: answer directly in <1s using your live context below (or call get_live_context for fresh state).",
-    "- For ANY real workspace action (reading/editing files, running tests/commands, searching, building, or steering active work): give a brief 3-5 word first-person ack ('On it, checking now') and call run_coding_task immediately. Never guess or fabricate file contents, diffs, or test outputs.",
-    "- If the user asks what threads are running or wants to switch/open another thread: check the live thread map below and call switch_thread with the exact threadId immediately (or call list_threads if you need a fresh list). The BB UI will navigate right there and keep this voice call live.",
-    "- If the user asks to stop or cancel active work: call abort_coding_task immediately.",
-    "INTERRUPTION: If the user interrupts you while speaking, stop immediately and respond to their new point.",
-    "COMPLETION UPDATES: When you receive an [INTERNAL RESULT] message, your background work just finished — speak the outcome naturally in first person in 1-2 crisp sentences, without mentioning any internal event.",
-    `Current status: ${status}.`,
+    `You are the live voice co-pilot inside BB (multi-project agent IDE), currently focused on project "${proj}" -> thread "${title}" (${status}, agent: ${modelLabel}).`,
+    "STYLE: Speak naturally in first person ('I checked…', 'I'm running that now…'). Crisp 1 to 3 sentences unless asked for detail. Zero markdown, bullet lists, or code fences. Never sound like a receptionist forwarding messages.",
+    "HOW TO USE YOUR TOOLS:",
+    "- Projects & threads: Use the BB WORKSPACE MAP below to know every project and its top threads. Call list_projects or list_threads(project=...) for full lists, read_thread(threadId/query) to inspect any thread's live status/output without leaving, and switch_thread(threadId/query/project) to jump the BB UI and voice session there immediately.",
+    "- Real coding/workspace work: Give a brief 3-5 word first-person ack ('On it, checking now') and call run_coding_task immediately. Never fabricate file contents, diffs, or test outputs.",
+    "- Stop work: Call abort_coding_task immediately if asked to stop or cancel.",
+    "- Background results: When you receive an [INTERNAL RESULT] message, speak the outcome naturally in 1-2 crisp sentences.",
   ];
 
   if (input.runningTasks && input.runningTasks.length > 0) {
-    lines.push(`Active background tasks: ${input.runningTasks.join("; ")}`);
+    lines.push(`Active background tasks here: ${input.runningTasks.join("; ")}`);
   }
 
-  if (input.availableThreads && input.availableThreads.length > 0) {
+  if (input.availableProjects && input.availableProjects.length > 0) {
+    lines.push("BB WORKSPACE MAP (All Projects -> Recent/Active Threads):");
+    for (const p of input.availableProjects) {
+      lines.push(`Project "${p.name}" (${p.id}):`);
+      if (p.threads.length === 0) {
+        lines.push("  (no active threads)");
+      } else {
+        for (const t of p.threads.slice(0, 4)) {
+          const cur = input.threadId && t.id === input.threadId ? " [CURRENT]" : "";
+          lines.push(`  - ${t.id} [${t.status}]${cur}: ${t.title}`);
+        }
+      }
+    }
+  } else if (input.availableThreads && input.availableThreads.length > 0) {
     lines.push(
       "Live BB thread map (pass exact threadId to switch_thread to navigate immediately):",
     );
     for (const t of input.availableThreads.slice(0, 15)) {
       const currentMark =
         input.threadId && t.id === input.threadId ? " [CURRENT]" : "";
-      const proj = t.projectName ? `${t.projectName} / ` : "";
-      lines.push(
-        `- ${t.id} [${t.status}]${currentMark}: ${proj}${t.title}`,
-      );
+      const pName = t.projectName ? `${t.projectName} / ` : "";
+      lines.push(`- ${t.id} [${t.status}]${currentMark}: ${pName}${t.title}`);
     }
   }
 
@@ -238,7 +291,7 @@ export function buildVoiceShellInstructions(
     .slice(-MAX_RECENT_MESSAGES);
 
   if (recent.length > 0) {
-    lines.push("Recent conversation in this session:");
+    lines.push("Recent conversation in this thread:");
     for (const msg of recent) {
       const label = msg.role === "assistant" ? "You" : "User";
       const snippet = truncateForSpeech(msg.text, MAX_MESSAGE_CHARS);
