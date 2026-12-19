@@ -8,11 +8,12 @@ import {
   useRpc,
 } from "@get-bb/plugin-sdk/app";
 import { toast } from "sonner";
-import type { VoiceThreadEventPayload, rpcContract } from "./server";
-import { VOICE_THREAD_CHANNEL } from "./server";
+import type { rpcContract } from "./server";
 import {
+  VOICE_THREAD_CHANNEL,
   estimateSessionCostUsd,
   truncateForSpeech,
+  type VoiceThreadEventPayload,
 } from "./src/fish-realtime";
 import {
   Pcm16PlaybackQueue,

@@ -11,6 +11,7 @@ import {
   FishTokenMintError,
   OPENROUTER_FISH_REALTIME_MODEL,
   OPENROUTER_REALTIME_WS_URL,
+  VOICE_THREAD_CHANNEL,
   buildSessionUpdateEvent,
   buildVoiceShellInstructions,
   estimateSessionCostUsd,
@@ -19,27 +20,8 @@ import {
   truncateForSpeech,
   type RealtimeMessageContext,
   type VoiceProvider,
+  type VoiceThreadEventPayload,
 } from "./src/fish-realtime.js";
-
-export const VOICE_THREAD_CHANNEL = "voice:thread";
-
-export type VoiceThreadEventPayload =
-  | { kind: "active"; threadId: string; status: string }
-  | {
-      kind: "idle";
-      threadId: string;
-      status: string;
-      summary: string;
-    }
-  | { kind: "failed"; threadId: string; error: string }
-  | { kind: "interaction_pending"; threadId: string; title: string }
-  | {
-      kind: "other_thread_alert";
-      threadId: string;
-      threadTitle: string;
-      reason: "failed" | "interaction_pending";
-      detail: string;
-    };
 
 const sessionUpdateSchema = z.object({
   type: z.literal("session.update"),

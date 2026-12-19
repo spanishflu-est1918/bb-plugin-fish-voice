@@ -5,6 +5,25 @@ export const OPENROUTER_REALTIME_WS_URL = `wss://openrouter.ai/api/alpha/realtim
 export const FISH_AUTH_TOKENS_URL = "https://api.fish.audio/v1/auth/tokens";
 export const FISH_REALTIME_SAMPLE_RATE = 24_000;
 export const FISH_COST_PER_MIN_USD = 0.02;
+export const VOICE_THREAD_CHANNEL = "voice:thread";
+
+export type VoiceThreadEventPayload =
+  | { kind: "active"; threadId: string; status: string }
+  | {
+      kind: "idle";
+      threadId: string;
+      status: string;
+      summary: string;
+    }
+  | { kind: "failed"; threadId: string; error: string }
+  | { kind: "interaction_pending"; threadId: string; title: string }
+  | {
+      kind: "other_thread_alert";
+      threadId: string;
+      threadTitle: string;
+      reason: "failed" | "interaction_pending";
+      detail: string;
+    };
 
 export type VoiceProvider = "openrouter" | "fish-audio";
 
