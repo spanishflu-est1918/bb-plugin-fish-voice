@@ -2,10 +2,34 @@ export const FISH_REALTIME_MODEL = "realtime-1-mini";
 export const OPENROUTER_FISH_REALTIME_MODEL = "fish-audio/realtime-1-mini";
 export const FISH_REALTIME_WS_URL = `wss://api.fish.audio/v1/realtime?model=${FISH_REALTIME_MODEL}`;
 export const OPENROUTER_REALTIME_WS_URL = `wss://openrouter.ai/api/alpha/realtime?model=${encodeURIComponent(OPENROUTER_FISH_REALTIME_MODEL)}`;
+export const GEMINI_LIVE_WS_BASE =
+  "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
 export const FISH_AUTH_TOKENS_URL = "https://api.fish.audio/v1/auth/tokens";
 export const FISH_REALTIME_SAMPLE_RATE = 24_000;
+export const GEMINI_LIVE_INPUT_SAMPLE_RATE = 16_000;
 export const FISH_COST_PER_MIN_USD = 0.02;
 export const VOICE_THREAD_CHANNEL = "voice:thread";
+
+export const GEMINI_LIVE_MODELS = [
+  "models/gemini-4-live",
+  "models/gemini-3.8-live",
+  "models/gemini-3.1-flash-live-preview",
+  "models/gemini-2.5-flash-native-audio-latest",
+] as const;
+
+export const GEMINI_PREBUILT_VOICES = [
+  { name: "Aoede", tone: "Warm, breezy, natural conversational female" },
+  { name: "Puck", tone: "Upbeat, energetic, friendly male" },
+  { name: "Charon", tone: "Informative, calm, steady male" },
+  { name: "Kore", tone: "Firm, crisp, clear female" },
+  { name: "Fenrir", tone: "Expressive, excitable male" },
+  { name: "Leda", tone: "Youthful, bright female" },
+  { name: "Orus", tone: "Deep, grounded, decisive male" },
+  { name: "Zephyr", tone: "Bright, light, articulate voice" },
+] as const;
+
+export type GeminiVoiceName = (typeof GEMINI_PREBUILT_VOICES)[number]["name"];
+export type VoiceProvider = "openrouter" | "fish-audio" | "gemini-live";
 
 export type VoiceThreadEventPayload =
   | { kind: "active"; threadId: string; status: string }
@@ -24,8 +48,6 @@ export type VoiceThreadEventPayload =
       reason: "failed" | "interaction_pending";
       detail: string;
     };
-
-export type VoiceProvider = "openrouter" | "fish-audio";
 
 export interface RealtimeMessageContext {
   role: "user" | "assistant";
@@ -217,6 +239,91 @@ export function sanitizeFishVoiceId(voice?: string | null): string | undefined {
   const trimmed = voice?.trim();
   if (!trimmed) return undefined;
   return FISH_VOICE_ID_RE.test(trimmed) ? trimmed : undefined;
+}
+
+export function sanitizeGeminiVoice(voice?: string | null): GeminiVoiceName {
+  const trimmed = voice?.trim();
+  const match = GEMINI_PREBUILT_VOICES.find(
+    (v) => v.name.toLowerCase() === trimmed?.toLowerCase(),
+  );
+  return match ? match.name : "Aoede";
+}
+
+export interface GeminiSetupMessage {
+  setup: {
+    model: string;
+    generationConfig: {
+      responseModalities: ["AUDIO"];
+      speechConfig: {
+        voiceConfig: {
+          prebuiltVoiceConfig: {
+            voiceName: string;
+          };
+        };
+      };
+    };
+    systemInstruction: {
+      parts: [{ text: string }];
+    };
+    tools: [
+      {
+        functionDeclarations: Array<{
+          name: string;
+          description: string;
+          behavior: "NON_BLOCKING";
+          parameters: {
+            type: "OBJECT";
+            properties: Record<string, { type: "STRING"; description: string }>;
+            required?: string[];
+          };
+        }>;
+      },
+    ];
+  };
+}
+
+export function buildGeminiSetupMessage(options: {
+  model: string;
+  voiceName?: string | null;
+  instructions: string;
+}): GeminiSetupMessage {
+  const declarations = FISH_VOICE_TOOLS.map((t) => {
+    const props: Record<string, { type: "STRING"; description: string }> = {};
+    for (const [k, v] of Object.entries(t.parameters.properties)) {
+      props[k] = { type: "STRING", description: v.description };
+    }
+    return {
+      name: t.name,
+      description: t.description,
+      behavior: "NON_BLOCKING" as const,
+      parameters: {
+        type: "OBJECT" as const,
+        properties: props,
+        ...(t.parameters.required.length > 0
+          ? { required: t.parameters.required }
+          : {}),
+      },
+    };
+  });
+  return {
+    setup: {
+      model: options.model,
+      generationConfig: {
+        responseModalities: ["AUDIO"],
+        speechConfig: {
+          voiceConfig: {
+            prebuiltVoiceConfig: {
+              voiceName: sanitizeGeminiVoice(options.voiceName),
+            },
+          },
+        },
+      },
+      systemInstruction: {
+        parts: [{ text: options.instructions }],
+      },
+      tools: [{ functionDeclarations: declarations }],
+    },
+  };
 }
 
 export function estimateSessionCostUsd(elapsedSeconds: number): number {

@@ -10,6 +10,8 @@ import {
 import { toast } from "sonner";
 import type { rpcContract } from "./server";
 import {
+  FISH_REALTIME_SAMPLE_RATE,
+  GEMINI_LIVE_INPUT_SAMPLE_RATE,
   VOICE_THREAD_CHANNEL,
   estimateSessionCostUsd,
   truncateForSpeech,
@@ -121,6 +123,8 @@ function VoiceOverlayBar() {
   const responseInFlightRef = useRef(false);
   const pendingUpdatesRef = useRef<string[]>([]);
   const agentWorkingRef = useRef(false);
+  const protocolRef = useRef<"openai-realtime" | "gemini-live">("openai-realtime");
+  const geminiReadyRef = useRef(false);
   const elapsedRef = useRef(0);
   const sessionStartMsRef = useRef(0);
   const lastActivityMsRef = useRef(Date.now());
@@ -222,6 +226,16 @@ function VoiceOverlayBar() {
     }
     const next = pendingUpdatesRef.current.shift();
     if (!next) return;
+    if (protocolRef.current === "gemini-live") {
+      if (!geminiReadyRef.current) return;
+      sendWsJson({
+        clientContent: {
+          turns: [{ role: "user", parts: [{ text: next }] }],
+          turnComplete: true,
+        },
+      });
+      return;
+    }
     sendWsJson({
       type: "conversation.item.create",
       item: {
@@ -324,23 +338,45 @@ function VoiceOverlayBar() {
         });
         if (cancelled) return;
         controller.setTitle(session.threadTitle);
+        protocolRef.current = session.protocol;
+        geminiReadyRef.current = false;
 
         idleTimeoutSecRef.current = session.guardrails.idleTimeoutSec;
         mutePauseSecRef.current = session.guardrails.mutePauseSec;
         maxSessionSecRef.current = session.guardrails.maxSessionSec;
         setAgentWorking(session.threadStatus === "active");
 
-        if (session.guardrails.todayEstimatedCostUsd >= session.guardrails.dailyBudgetUsd) {
+        if (
+          session.protocol === "openai-realtime" &&
+          session.guardrails.todayEstimatedCostUsd >= session.guardrails.dailyBudgetUsd
+        ) {
           toast.warning(
             `Fish Voice soft daily budget ($${session.guardrails.dailyBudgetUsd.toFixed(2)}) reached — session still allowed.`,
           );
         }
 
+        const isGemini = session.protocol === "gemini-live";
         const mic = await startMicPcmCapture({
-          isMuted: () => mutedRef.current,
+          targetSampleRate: isGemini
+            ? GEMINI_LIVE_INPUT_SAMPLE_RATE
+            : FISH_REALTIME_SAMPLE_RATE,
+          isMuted: () => mutedRef.current || (isGemini && !geminiReadyRef.current),
           onPcm16Base64: (audioBase64) => {
             const ws = wsRef.current;
-            if (ws && ws.readyState === WebSocket.OPEN) {
+            if (!ws || ws.readyState !== WebSocket.OPEN) return;
+            if (isGemini) {
+              if (!geminiReadyRef.current) return;
+              ws.send(
+                JSON.stringify({
+                  realtimeInput: {
+                    audio: {
+                      mimeType: "audio/pcm;rate=16000",
+                      data: audioBase64,
+                    },
+                  },
+                }),
+              );
+            } else {
               ws.send(
                 JSON.stringify({
                   type: "input_audio_buffer.append",
@@ -400,13 +436,22 @@ function VoiceOverlayBar() {
             window.clearTimeout(fallbackConfigTimer);
             fallbackConfigTimer = null;
           }
-          ws.send(JSON.stringify(session.sessionUpdate));
+          if (isGemini && session.geminiSetup) {
+            ws.send(JSON.stringify(session.geminiSetup));
+          } else if (session.sessionUpdate) {
+            ws.send(JSON.stringify(session.sessionUpdate));
+          }
         };
 
         ws.onopen = () => {
           window.clearTimeout(connectTimer);
           if (cancelled) {
             ws.close();
+            return;
+          }
+          if (isGemini) {
+            setActivityNote("Configuring Gemini Live…");
+            applyInitialSessionUpdate();
             return;
           }
           sessionStartMsRef.current = Date.now();
@@ -417,23 +462,16 @@ function VoiceOverlayBar() {
           fallbackConfigTimer = window.setTimeout(applyInitialSessionUpdate, 1200);
         };
 
-        const handleToolCall = async (
-          callId: string,
+        const executeBridgeTool = async (
           name: string,
-          rawArgs: string,
-        ) => {
+          args: Record<string, unknown>,
+        ): Promise<{
+          output: Record<string, unknown>;
+          switchedSessionUpdate?: unknown;
+          switchedContextText?: string;
+          scheduling?: "WHEN_IDLE" | "SILENT";
+        }> => {
           touchActivity();
-          let args: Record<string, unknown> = {};
-          try {
-            const parsed = JSON.parse(rawArgs || "{}");
-            if (parsed && typeof parsed === "object") {
-              args = parsed as Record<string, unknown>;
-            }
-          } catch {
-            args = {};
-          }
-
-          let output: Record<string, unknown>;
           const currentThreadId = activeThreadIdRef.current ?? target!.threadId;
           try {
             if (name === "run_coding_task") {
@@ -446,22 +484,25 @@ function VoiceOverlayBar() {
                   ? args.threadId.trim()
                   : currentThreadId;
               if (!instruction) {
-                output = { ok: false, error: "Empty instruction" };
-              } else {
-                if (targetId === currentThreadId) setAgentWorking(true);
-                setActivityNote(`Working: "${instruction.slice(0, 48)}"`);
-                const res = await rpc.call("dispatchToThread", {
-                  threadId: targetId,
-                  message: instruction,
-                });
-                output = {
+                return { output: { ok: false, error: "Empty instruction" } };
+              }
+              if (targetId === currentThreadId) setAgentWorking(true);
+              setActivityNote(`Working: "${instruction.slice(0, 48)}"`);
+              const res = await rpc.call("dispatchToThread", {
+                threadId: targetId,
+                message: instruction,
+              });
+              return {
+                output: {
                   ok: true,
                   threadId: targetId,
                   status: res.status,
                   note: "Started asynchronously. You will receive an [INTERNAL RESULT] when finished.",
-                };
-              }
-            } else if (name === "abort_coding_task") {
+                },
+                scheduling: "SILENT",
+              };
+            }
+            if (name === "abort_coding_task") {
               const targetId =
                 typeof args.threadId === "string" && args.threadId.trim()
                   ? args.threadId.trim()
@@ -469,11 +510,15 @@ function VoiceOverlayBar() {
               setActivityNote("Stopping current task…");
               await rpc.call("stopThread", { threadId: targetId });
               if (targetId === currentThreadId) setAgentWorking(false);
-              output = { ok: true, threadId: targetId, note: "Stopped active work." };
-            } else if (name === "list_projects") {
+              return {
+                output: { ok: true, threadId: targetId, note: "Stopped active work." },
+              };
+            }
+            if (name === "list_projects") {
               const res = await rpc.call("listProjects");
-              output = { ok: true, projects: res.projects };
-            } else if (name === "read_thread" || name === "get_live_context") {
+              return { output: { ok: true, projects: res.projects } };
+            }
+            if (name === "read_thread" || name === "get_live_context") {
               const targetId =
                 typeof args.threadId === "string" && args.threadId.trim()
                   ? args.threadId.trim()
@@ -493,18 +538,20 @@ function VoiceOverlayBar() {
               if (st.threadId === currentThreadId) {
                 setAgentWorking(st.status === "active");
               }
-              output = {
-                threadId: st.threadId,
-                projectName: st.projectName,
-                status: st.status,
-                title: st.title,
-                runningTasks: st.runningTasks,
-                lastAssistantText: st.lastAssistantText || "(none yet)",
-                recentTurns: st.recentTurns,
+              return {
+                output: {
+                  threadId: st.threadId,
+                  projectName: st.projectName,
+                  status: st.status,
+                  title: st.title,
+                  runningTasks: st.runningTasks,
+                  lastAssistantText: st.lastAssistantText || "(none yet)",
+                  recentTurns: st.recentTurns,
+                },
               };
-            } else if (name === "list_threads") {
-              const filter =
-                args.filter === "running" ? "running" : "all";
+            }
+            if (name === "list_threads") {
+              const filter = args.filter === "running" ? "running" : "all";
               const project =
                 typeof args.project === "string" && args.project.trim()
                   ? args.project.trim()
@@ -518,12 +565,9 @@ function VoiceOverlayBar() {
                 ...(project ? { project } : {}),
                 ...(query ? { query } : {}),
               });
-              output = {
-                ok: true,
-                currentThreadId,
-                threads: res.threads,
-              };
-            } else if (name === "switch_thread") {
+              return { output: { ok: true, currentThreadId, threads: res.threads } };
+            }
+            if (name === "switch_thread") {
               const nextThreadId =
                 typeof args.threadId === "string" && args.threadId.trim()
                   ? args.threadId.trim()
@@ -553,42 +597,80 @@ function VoiceOverlayBar() {
               }
               setAgentWorking(res.threadStatus === "active");
               setActivityNote(`Switched to ${res.threadTitle}`);
-              // Send tool result & trigger reply first, then hot-update session context.
-              sendWsJson({
-                type: "conversation.item.create",
-                item: {
-                  type: "function_call_output",
-                  call_id: callId,
-                  output: JSON.stringify({
-                    ok: true,
-                    threadId: res.threadId,
-                    threadTitle: res.threadTitle,
-                    status: res.threadStatus,
-                  }),
+              return {
+                output: {
+                  ok: true,
+                  threadId: res.threadId,
+                  threadTitle: res.threadTitle,
+                  status: res.threadStatus,
+                  ...(isGemini ? { context: res.contextUpdateText } : {}),
                 },
-              });
-              sendWsJson(res.sessionUpdate);
-              sendWsJson({ type: "response.create" });
-              return;
-            } else {
-              output = { ok: false, error: `Unknown tool: ${name}` };
+                switchedSessionUpdate: res.sessionUpdate,
+                switchedContextText: res.contextUpdateText,
+              };
             }
+            return { output: { ok: false, error: `Unknown tool: ${name}` } };
           } catch (err) {
-            output = {
-              ok: false,
-              error: err instanceof Error ? err.message : String(err),
+            return {
+              output: {
+                ok: false,
+                error: err instanceof Error ? err.message : String(err),
+              },
             };
           }
+        };
 
+        const handleToolCall = async (
+          callId: string,
+          name: string,
+          rawArgs: string,
+        ) => {
+          let args: Record<string, unknown> = {};
+          try {
+            const parsed = JSON.parse(rawArgs || "{}");
+            if (parsed && typeof parsed === "object") {
+              args = parsed as Record<string, unknown>;
+            }
+          } catch {
+            args = {};
+          }
+          const res = await executeBridgeTool(name, args);
           sendWsJson({
             type: "conversation.item.create",
             item: {
               type: "function_call_output",
               call_id: callId,
-              output: JSON.stringify(output),
+              output: JSON.stringify(res.output),
             },
           });
+          if (res.switchedSessionUpdate) {
+            sendWsJson(res.switchedSessionUpdate);
+          }
           sendWsJson({ type: "response.create" });
+        };
+
+        const handleGeminiToolCalls = async (
+          fcs: Array<{ id?: string; name?: string; args?: Record<string, unknown> }>,
+        ) => {
+          const functionResponses: Array<{
+            id: string;
+            name: string;
+            scheduling: "WHEN_IDLE" | "SILENT";
+            response: Record<string, unknown>;
+          }> = [];
+          for (const fc of fcs) {
+            if (!fc.id || !fc.name) continue;
+            const res = await executeBridgeTool(fc.name, fc.args ?? {});
+            functionResponses.push({
+              id: fc.id,
+              name: fc.name,
+              scheduling: res.scheduling ?? "WHEN_IDLE",
+              response: res.output,
+            });
+          }
+          if (functionResponses.length > 0) {
+            sendWsJson({ toolResponse: { functionResponses } });
+          }
         };
 
         ws.onmessage = (event) => {
@@ -599,6 +681,64 @@ function VoiceOverlayBar() {
           } catch {
             return;
           }
+          if (isGemini) {
+            if (msg.setupComplete) {
+              geminiReadyRef.current = true;
+              sessionStartMsRef.current = Date.now();
+              lastActivityMsRef.current = Date.now();
+              controller.setMode("live");
+              setActivityNote("Live (Gemini) · speak anytime");
+              return;
+            }
+            if (msg.toolCall) {
+              const fcs = (
+                msg.toolCall as {
+                  functionCalls?: Array<{
+                    id?: string;
+                    name?: string;
+                    args?: Record<string, unknown>;
+                  }>;
+                }
+              ).functionCalls;
+              if (Array.isArray(fcs) && fcs.length > 0) {
+                void handleGeminiToolCalls(fcs);
+              }
+              return;
+            }
+            if (msg.serverContent) {
+              const sc = msg.serverContent as {
+                interrupted?: boolean;
+                modelTurn?: {
+                  parts?: Array<{
+                    inlineData?: { mimeType?: string; data?: string };
+                  }>;
+                };
+              };
+              if (sc.interrupted) {
+                touchActivity();
+                playbackRef.current?.flush();
+                setActivityNote("Listening…");
+              }
+              const parts = sc.modelTurn?.parts;
+              if (Array.isArray(parts)) {
+                for (const part of parts) {
+                  const mime = part.inlineData?.mimeType;
+                  const data = part.inlineData?.data;
+                  if (mime?.startsWith("audio/") && typeof data === "string") {
+                    touchActivity();
+                    const rateMatch = mime.match(/rate=(\d+)/i);
+                    const rate = rateMatch ? Number(rateMatch[1]) : 24_000;
+                    playbackRef.current?.enqueue(
+                      data,
+                      Number.isFinite(rate) && rate > 0 ? rate : 24_000,
+                    );
+                  }
+                }
+              }
+              return;
+            }
+          }
+
           const type = typeof msg.type === "string" ? msg.type : "";
 
           if (type === "session.created") {
@@ -761,7 +901,16 @@ function VoiceOverlayBar() {
         controller.rebind(res.threadId, res.threadTitle);
         setAgentWorking(res.threadStatus === "active");
         setActivityNote(`Following ${res.threadTitle}`);
-        sendWsJson(res.sessionUpdate);
+        if (protocolRef.current === "gemini-live") {
+          sendWsJson({
+            clientContent: {
+              turns: [{ role: "user", parts: [{ text: res.contextUpdateText }] }],
+              turnComplete: false,
+            },
+          });
+        } else {
+          sendWsJson(res.sessionUpdate);
+        }
       })
       .catch(() => {});
     return () => {
@@ -968,11 +1117,13 @@ interface ProjectVoiceItem {
 function VoiceSettingsSection() {
   const rpc = useRpc<typeof rpcContract>();
   const [status, setStatus] = useState<{
-    provider: "openrouter" | "fish-audio";
+    provider: "openrouter" | "fish-audio" | "gemini-live";
     configured: boolean;
     hasFishCatalogKey: boolean;
     defaultVoiceId: string;
     defaultVoiceName: string;
+    geminiModel: string;
+    geminiVoice: string;
     todayUsedSeconds: number;
     todayEstimatedCostUsd: number;
     dailyBudgetUsd: number;
@@ -1094,7 +1245,9 @@ function VoiceSettingsSection() {
             <div className="font-medium">Live Voice Status</div>
             <div className="text-xs text-muted-foreground">
               {status
-                ? `${status.provider === "openrouter" ? "OpenRouter" : "Fish Audio Direct"} · Voice: ${status.defaultVoiceName}`
+                ? status.provider === "gemini-live"
+                  ? `Gemini Live (${status.geminiModel.replace(/^models\//, "")}) · Voice: ${status.geminiVoice}`
+                  : `${status.provider === "openrouter" ? "OpenRouter" : "Fish Audio Direct"} · Voice: ${status.defaultVoiceName}`
                 : "Loading…"}
             </div>
           </div>

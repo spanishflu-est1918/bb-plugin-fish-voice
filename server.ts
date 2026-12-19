@@ -9,14 +9,19 @@ import {
   FISH_REALTIME_MODEL,
   FISH_REALTIME_WS_URL,
   FishTokenMintError,
+  GEMINI_LIVE_MODELS,
+  GEMINI_LIVE_WS_BASE,
+  GEMINI_PREBUILT_VOICES,
   OPENROUTER_FISH_REALTIME_MODEL,
   OPENROUTER_REALTIME_WS_URL,
   VOICE_THREAD_CHANNEL,
+  buildGeminiSetupMessage,
   buildSessionUpdateEvent,
   buildVoiceShellInstructions,
   estimateSessionCostUsd,
   mintFishRealtimeToken,
   sanitizeFishVoiceId,
+  sanitizeGeminiVoice,
   truncateForSpeech,
   type RealtimeMessageContext,
   type VoiceProvider,
@@ -64,11 +69,13 @@ export const rpcContract = defineRpcContract({
   status: {
     input: z.null(),
     output: z.object({
-      provider: z.enum(["openrouter", "fish-audio"]),
+      provider: z.enum(["openrouter", "fish-audio", "gemini-live"]),
       configured: z.boolean(),
       hasFishCatalogKey: z.boolean(),
       defaultVoiceId: z.string(),
       defaultVoiceName: z.string(),
+      geminiModel: z.string(),
+      geminiVoice: z.string(),
       idleTimeoutSec: z.number(),
       mutePauseSec: z.number(),
       maxSessionSec: z.number(),
@@ -169,6 +176,7 @@ export const rpcContract = defineRpcContract({
       threadStatus: z.string(),
       voiceId: z.string().optional(),
       sessionUpdate: sessionUpdateSchema,
+      contextUpdateText: z.string(),
     }),
   },
   createSession: {
@@ -179,6 +187,7 @@ export const rpcContract = defineRpcContract({
       })
       .strict(),
     output: z.object({
+      protocol: z.enum(["openai-realtime", "gemini-live"]),
       transport: z.enum(["direct", "relay"]),
       wsUrl: z.string(),
       token: z.string().optional(),
@@ -187,7 +196,8 @@ export const rpcContract = defineRpcContract({
       threadId: z.string(),
       threadTitle: z.string(),
       threadStatus: z.string(),
-      sessionUpdate: sessionUpdateSchema,
+      sessionUpdate: sessionUpdateSchema.optional(),
+      geminiSetup: z.any().optional(),
       guardrails: z.object({
         idleTimeoutSec: z.number(),
         mutePauseSec: z.number(),
@@ -401,10 +411,11 @@ export default async function plugin(bb: BbPluginApi) {
     provider: {
       type: "select",
       label: "Realtime Provider",
-      options: ["openrouter", "fish-audio"],
+      options: ["openrouter", "fish-audio", "gemini-live"],
       experimental_optionLabels: {
         openrouter: "OpenRouter (fish-audio/realtime-1-mini)",
         "fish-audio": "Fish Audio Direct (realtime-1-mini)",
+        "gemini-live": "Gemini Live (models/gemini-4-live)",
       },
       default: "openrouter",
     },
@@ -415,8 +426,31 @@ export default async function plugin(bb: BbPluginApi) {
     },
     fishApiKey: {
       type: "string",
-      label: "Fish Audio API key (optional, for Direct provider)",
+      label: "Fish Audio API key (optional, for Direct & voice catalog)",
       secret: true,
+    },
+    geminiApiKey: {
+      type: "string",
+      label: "Gemini API key (for Gemini Live provider)",
+      secret: true,
+    },
+    geminiModel: {
+      type: "select",
+      label: "Gemini Live Model",
+      options: [...GEMINI_LIVE_MODELS],
+      experimental_optionLabels: {
+        "models/gemini-4-live": "Gemini 4 Live (Recommended)",
+        "models/gemini-3.8-live": "Gemini 3.8 Live",
+        "models/gemini-3.1-flash-live-preview": "Gemini 3.1 Flash Live Preview",
+        "models/gemini-2.5-flash-native-audio-latest": "Gemini 2.5 Flash Native Audio",
+      },
+      default: "models/gemini-4-live",
+    },
+    geminiVoice: {
+      type: "select",
+      label: "Gemini Live Voice",
+      options: GEMINI_PREBUILT_VOICES.map((v) => v.name),
+      default: "Aoede",
     },
     defaultVoiceId: {
       type: "string",
@@ -458,7 +492,20 @@ export default async function plugin(bb: BbPluginApi) {
     upstreamWsUrl: string;
   } {
     const provider: VoiceProvider =
-      cfg.provider === "fish-audio" ? "fish-audio" : "openrouter";
+      cfg.provider === "gemini-live"
+        ? "gemini-live"
+        : cfg.provider === "fish-audio"
+          ? "fish-audio"
+          : "openrouter";
+    if (provider === "gemini-live") {
+      const apiKey = cfg.geminiApiKey?.trim() ?? "";
+      return {
+        provider,
+        apiKey,
+        model: cfg.geminiModel,
+        upstreamWsUrl: `${GEMINI_LIVE_WS_BASE}?key=${encodeURIComponent(apiKey)}`,
+      };
+    }
     if (provider === "openrouter") {
       return {
         provider,
@@ -766,6 +813,8 @@ export default async function plugin(bb: BbPluginApi) {
         hasFishCatalogKey: Boolean(cfg.fishApiKey?.trim()),
         defaultVoiceId,
         defaultVoiceName: await readDefaultVoiceName(defaultVoiceId),
+        geminiModel: cfg.geminiModel,
+        geminiVoice: sanitizeGeminiVoice(cfg.geminiVoice),
         idleTimeoutSec: cfg.idleTimeoutSec,
         mutePauseSec: cfg.mutePauseSec,
         maxSessionSec: cfg.maxSessionSec,
@@ -1054,6 +1103,22 @@ export default async function plugin(bb: BbPluginApi) {
         `[rpc:switchThread] ${fromThreadId ?? "none"} -> ${targetId} (${projectName} / ${thread.title || "Untitled"}) query=${JSON.stringify(query ?? "")} in ${Date.now() - t0}ms`,
       );
 
+      const recentLines = recentMessages
+        .slice(-4)
+        .map(
+          (m) =>
+            `- ${m.role === "assistant" ? "You" : "User"}: ${truncateForSpeech(m.text, 220)}`,
+        )
+        .join("\n");
+
+      const contextUpdateText = [
+        `[INTERNAL CONTEXT SWITCH] You are now focused on project "${projectName}" -> thread "${thread.title || "Untitled thread"}" (${targetId}, status=${thread.status}).`,
+        runningTasks.length > 0 ? `Running tasks: ${runningTasks.join("; ")}` : "",
+        recentLines ? `Recent turns:\n${recentLines}` : "",
+      ]
+        .filter(Boolean)
+        .join("\n");
+
       return {
         ok: true,
         threadId: targetId,
@@ -1065,6 +1130,7 @@ export default async function plugin(bb: BbPluginApi) {
           voice: resolvedVoice,
           model: resolved.model,
         }),
+        contextUpdateText,
       };
     },
 
@@ -1075,9 +1141,11 @@ export default async function plugin(bb: BbPluginApi) {
         throw new experimental_PluginRpcRefusal({
           code: "invalid",
           message:
-            resolved.provider === "openrouter"
-              ? "OpenRouter API key is not configured. Set openrouterApiKey in Fish Voice settings."
-              : "Fish Audio API key is not configured. Set fishApiKey in Fish Voice settings.",
+            resolved.provider === "gemini-live"
+              ? "Gemini API key is not configured. Set geminiApiKey in Fish Voice settings."
+              : resolved.provider === "openrouter"
+                ? "OpenRouter API key is not configured. Set openrouterApiKey in Fish Voice settings."
+                : "Fish Audio API key is not configured. Set fishApiKey in Fish Voice settings.",
         });
       }
 
@@ -1106,6 +1174,34 @@ export default async function plugin(bb: BbPluginApi) {
         availableProjects,
         availableThreads,
       });
+
+      if (resolved.provider === "gemini-live") {
+        attachedThreads.set(threadId, Date.now());
+        bb.log.info(
+          `Prepared gemini-live session (${resolved.model}) for thread ${threadId}`,
+        );
+        return {
+          protocol: "gemini-live" as const,
+          transport: "relay" as const,
+          wsUrl: `/api/v1/plugins/${bb.pluginId}/http/realtime`,
+          model: resolved.model,
+          threadId,
+          threadTitle: thread.title || "Untitled thread",
+          threadStatus: thread.status,
+          geminiSetup: buildGeminiSetupMessage({
+            model: resolved.model,
+            voiceName: cfg.geminiVoice,
+            instructions,
+          }),
+          guardrails: {
+            idleTimeoutSec: cfg.idleTimeoutSec,
+            mutePauseSec: cfg.mutePauseSec,
+            maxSessionSec: cfg.maxSessionSec,
+            dailyBudgetUsd: cfg.dailyBudgetUsd,
+            todayEstimatedCostUsd,
+          },
+        };
+      }
 
       const projectOverrides = await readProjectVoices();
       const projectVoice = thread.projectId
@@ -1149,6 +1245,7 @@ export default async function plugin(bb: BbPluginApi) {
       );
 
       return {
+        protocol: "openai-realtime" as const,
         transport,
         wsUrl,
         ...(token ? { token } : {}),
@@ -1326,14 +1423,18 @@ export default async function plugin(bb: BbPluginApi) {
               return;
             }
 
-            const headers: Record<string, string> = {
-              Authorization: `Bearer ${resolved.apiKey}`,
-            };
+            const headers: Record<string, string> = {};
+            if (resolved.provider !== "gemini-live") {
+              headers.Authorization = `Bearer ${resolved.apiKey}`;
+            }
             if (resolved.provider === "openrouter") {
               headers["X-OpenRouter-Title"] = "BB Fish Voice";
             }
 
-            const ws = new WebSocket(resolved.upstreamWsUrl, { headers });
+            const ws =
+              resolved.provider === "gemini-live"
+                ? new WebSocket(resolved.upstreamWsUrl)
+                : new WebSocket(resolved.upstreamWsUrl, { headers });
             const wsOpenedAt = Date.now();
             let firstAudioLogged = false;
             upstream = ws;
@@ -1424,12 +1525,17 @@ export default async function plugin(bb: BbPluginApi) {
             ws.on("close", (code, reasonBuf) => {
               const reason = reasonBuf?.toString("utf8") || "";
               bb.log.info(
-                `[ws:close] code=${code} duration=${Math.round((Date.now() - wsOpenedAt) / 1000)}s reason=${reason.slice(0, 120)}`,
+                `[ws:close] code=${code} duration=${Math.round((Date.now() - wsOpenedAt) / 1000)}s reason=${reason.slice(0, 160)}`,
               );
               activeRelays.delete(ws);
               if (upstream === ws) upstream = null;
               try {
-                clientSocket.close(code === 1000 ? 1000 : 1011);
+                if (code !== 1000 && reason) {
+                  clientSocket.send(
+                    JSON.stringify({ type: "error", error: { message: reason, code } }),
+                  );
+                }
+                clientSocket.close(code === 1000 ? 1000 : 1011, reason.slice(0, 120));
               } catch {
                 // Ignore close error.
               }

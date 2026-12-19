@@ -86,7 +86,10 @@ export class Pcm16PlaybackQueue {
     return this.speaking;
   }
 
-  enqueue(base64Pcm16: string): void {
+  enqueue(
+    base64Pcm16: string,
+    sampleRate: number = FISH_REALTIME_SAMPLE_RATE,
+  ): void {
     const ctx = this.getAudioContext();
     if (!ctx || !base64Pcm16) return;
     if (ctx.state === "suspended") {
@@ -95,7 +98,7 @@ export class Pcm16PlaybackQueue {
     const samples = pcm16Base64ToFloat32(base64Pcm16);
     if (samples.length === 0) return;
 
-    const buffer = ctx.createBuffer(1, samples.length, FISH_REALTIME_SAMPLE_RATE);
+    const buffer = ctx.createBuffer(1, samples.length, sampleRate);
     buffer.getChannelData(0).set(samples);
 
     const node = ctx.createBufferSource();
@@ -153,6 +156,7 @@ export interface MicCaptureHandle {
  * base64 chunks via AudioWorkletNode (falling back to ScriptProcessorNode).
  */
 export async function startMicPcmCapture(options: {
+  targetSampleRate?: number;
   isMuted: () => boolean;
   onPcm16Base64: (base64: string) => void;
 }): Promise<MicCaptureHandle> {
@@ -193,12 +197,13 @@ export async function startMicPcmCapture(options: {
   analyser.smoothingTimeConstant = 0.72;
   source.connect(analyser);
 
+  const targetRate = options.targetSampleRate ?? FISH_REALTIME_SAMPLE_RATE;
   const emitChunk = (raw: Float32Array) => {
     if (options.isMuted()) return;
     const downsampled = downsampleFloat32(
       raw,
       audioCtx.sampleRate,
-      FISH_REALTIME_SAMPLE_RATE,
+      targetRate,
     );
     options.onPcm16Base64(float32ToPcm16Base64(downsampled));
   };
